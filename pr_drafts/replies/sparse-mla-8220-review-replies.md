@@ -1,12 +1,13 @@
 # PR ROCm/aiter#8220: replies to the review
 
-Head after this work: `5db6b8ecdb2134a04664d832980b210a8eec910f` (rebased on upstream main `18c13ef2a`).
+Head after this work: `dcc5861ccfbbf53c1c38bd8ac350ba9bf4365744` (rebased on upstream main `18c13ef2a`).
 
 ## 1. PR comment to post
 
-@vgokhale All Copilot comments are addressed at head `5db6b8ecd`. The branch is rebased on main `18c13ef2a`, and the two merge conflicts are resolved.
+@vgokhale All Copilot comments are addressed at head `dcc5861cc`. The branch is rebased on main `18c13ef2a`, and the two merge conflicts are resolved.
 
 Changed:
+- **Rows above 2048 indices (High).** The first revision routed any flat list of C * 2048 indices, so a CSR with a row above 2048 indices lost the rest of that row. `kv_indices` can now be a `[C, K]` table, where row c holds the ids of query c and -1 pads the row. Only a `[C, 2048]` table runs the 64-head kernels. The shape proves the row bound with no device read, so the check is safe under CUDA graph capture. A flat list keeps the previous path. A 2-D `kv_indices` raised `ValueError` before, so no existing call changes. New tests: a flat padded list and a flat list with an uneven row are not routed and stay correct.
 - **Output addressing (High).** An `out` buffer that spans 2 GB or more now keeps the previous path. The kernels store through 32-bit buffer offsets, so a host gate covers both the row term and the per-element offsets. New test: `test_sparse_mla_fp8_h64_decode_wide_out`.
 - **Helper reuse.** The Triton 3.8 probe is `arch_info.gluon_dialect_supported` in `utils/_triton/arch_info.py`. `relayout` in `sparse_mla_fp8.py` takes an optional dtype and shape, and the small kernel uses it. The panel kernel imports `_wide_query_scores` from the split kernel. The 64-head tests use the shared `reference()`, which now masks -1 indices.
 - **Docstrings.** Kernel-module, helper and test docstrings are one or two sentences.
@@ -14,10 +15,9 @@ Changed:
 - **Benchmark.** `bench_sparse_mla.py` counts only valid indices as gathered cache rows when rows are padded with -1.
 
 Not changed, with the reason:
-- **Rows above 2048 indices (High).** <TODO(Rita): keep or replace, see section 3.> This route is for the -1-padded `[C, 2048]` top-k table. The `has_invalid` docstring states that no row may hold more than 2048 indices. The row lengths are GPU values, so a host check needs a sync and cannot run under CUDA graph capture.
 - **Probe copies in other wrappers.** The GDN and paged-attention-output-gate wrappers keep their own probe in this PR. They can import the shared one in a follow-up.
 
-Validation at this head, MI355X (gfx950), Triton 3.8.0: `pytest -q op_tests/triton_tests/attention/test_sparse_mla.py` gives 195 passed, 1 skipped. `black --check` and `ruff check` (0.16.0) pass. The full benchmark was run again against main `18c13ef2a`: rotating geomean 1.63x at a 151 MB pool, 1.51x at 2.42 GB and 1.51x at 4.29 GB versus main's fp8 path, all numerics rows pass. The PR description has a "Revision 2" section with these numbers.
+Validation at this head, MI355X (gfx950), Triton 3.8.0: `pytest -q op_tests/triton_tests/attention/test_sparse_mla.py` gives 197 passed, 1 skipped. `black --check` and `ruff check` (0.16.0) pass. The full benchmark was run again against main `18c13ef2a`: rotating geomean 1.77x at a 151 MB pool, 1.61x at 2.42 GB and 1.61x at 4.29 GB versus main's fp8 path, and all numerics rows pass. The kernels no longer load `kv_indptr`, which makes them 0.3 to 1.2 us faster than in the first revision. The PR description has a "Revision 2" section with these numbers.
 
 The Aiter Test Gate failure on the old head was in "Standard Tests" shard 4, which also failed on #8222 at the same time. This PR changes only Triton files. The rebase starts a new run.
 
@@ -89,7 +89,7 @@ Threads: https://github.com/ROCm/aiter/pull/8220#discussion_r4621875944, https:/
 
 Threads: https://github.com/ROCm/aiter/pull/8220#discussion_r4621875025
 
-> TODO(Rita): see section 3 below. Default reply: Not changed. This route is for the -1-padded `[C, 2048]` top-k table, where each row holds exactly 2048 entries. The `has_invalid` docstring states the limit: no row may hold more than 2048 indices. The row lengths are values on the GPU, so a host check needs a sync and cannot run under CUDA graph capture. A ragged CSR with -1 sentinels, exactly C * 2048 indices and a row above 2048 is the only call that changes.
+> Fixed in dcc5861cc. `kv_indices` can now be a `[C, K]` table, and only a `[C, 2048]` table runs the 64-head kernels. The shape proves that no row holds more than 2048 indices, with no device read. The kernels take each row from its table position and do not load `kv_indptr`. A flat list, such as the `kv_indptr=[0, 4096, 4096]` case, keeps the previous path. `test_sparse_mla_fp8_h64_decode_uneven_rows` checks that case, and the `flat` case of `test_sparse_mla_fp8_h64_decode_fallback` checks a flat padded list.
 
 ### `bench_sparse_mla.py` line 144 (1 thread)
 
@@ -132,14 +132,3 @@ Threads: https://github.com/ROCm/aiter/pull/8220#discussion_r4621876674, https:/
 Threads: https://github.com/ROCm/aiter/pull/8220#discussion_r4621876829, https://github.com/ROCm/aiter/pull/8220#discussion_r4621876871, https://github.com/ROCm/aiter/pull/8220#discussion_r4621876915, https://github.com/ROCm/aiter/pull/8220#discussion_r4621876975
 
 > Fixed in 5db6b8ecd. `reference()` now masks -1 indices, and the 64-head tests call it on the dequantized q and cache. The second reference and its untyped allocation are removed.
-
-## 3. Open decision: rows above 2048 indices
-
-Copilot finding: with C=2 and `kv_indptr=[0, 4096, 4096]`, the call has C * 2048 indices and passes the route check, but the kernels read only the first 2048 entries of row 0. Before this PR the generic kernel handled that call correctly.
-
-Options:
-- **A. Keep the documented limit (current state).** No code change. The reply above explains it. Risk: a maintainer does not accept a "no change" answer on a High finding.
-- **B. Explicit opt-in.** Route only when the caller passes a new optional keyword that promises the row bound. This is sound, but it adds a public keyword to `sparse_mla_fwd`.
-- **C. Fail loudly on the device.** The kernels write NaN for a row whose count is above 2048. No API change, but it edits the three tuned kernels and needs a new timing run.
-
-A host-side check of the row lengths is not an option: it needs a GPU sync and cannot run under CUDA graph capture.

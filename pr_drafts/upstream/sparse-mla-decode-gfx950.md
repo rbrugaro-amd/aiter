@@ -1,8 +1,8 @@
 ## Summary
 
 `sparse_mla_fwd` gets three Gluon kernels for the GLM-5.2 FP8 EP8 decode call: 64 query heads
-per rank, fp8 e4m3 q, an fp8_scalar `[slots, 576]` cache, fp8 dots, and a `[C, 2048]` top-k
-table padded with -1 (`has_invalid=True`). The call keeps the same signature. The new kernels
+per rank, fp8 e4m3 q, an fp8_scalar `[slots, 576]` cache, fp8 dots, and `kv_indices` given as a `[C, 2048]`
+top-k table padded with -1 (`has_invalid=True`). The signature is the same; `kv_indices` now also accepts a table. The new kernels
 run for C in {1, 2, 4, 8, 12, 16, 24, 32} query rows on gfx950 with Triton >= 3.8; every other
 call takes the path it took before.
 
@@ -24,13 +24,13 @@ faster than upstream's fastest arm while passing the numerics check on both draw
 - `aiter/ops/triton/_gluon_kernels/gfx950/attention/sparse_mla_fp8_h64_small.py` (C 1-8),
   `..._split.py` (C 12, 24), `..._panel.py` (C 16, 32): one partials kernel per
   (row, head tile, key split) + one merge kernel. fp8 MFMA QK and rope, bf16 hi/lo (or fp16/bf16)
-  PV, FP32 split partials. The kernels read `kv_indices[kv_indptr[row] : kv_indptr[row] + 2048]`,
-  mask `-1` and positions past the row's count, apply `sm_scale * q_scale * kv_scale` to the
+  PV, FP32 split partials. The kernels read row c of the `[C, 2048]` `kv_indices` table,
+  mask `-1`, apply `sm_scale * q_scale * kv_scale` to the
   scores and `kv_scale` to the output, and store into `out` through its strides.
 - `aiter/ops/triton/attention/sparse_mla.py`: `_h64_decode_config` (shape/contract check +
   config lookup), `_sparse_mla_fwd_gfx950_fp8_h64` (launcher), route in `sparse_mla_fwd`
   gated on gfx950, fp8_scalar, fp8 dots, fp8 q, `has_invalid`, 512/64 geometry, no
-  `kv_splits`/`skip_reduce`/`return_lse`/sink/extra/epilogue, C * 2048 indices, a flat
+  `kv_splits`/`skip_reduce`/`return_lse`/sink/extra/epilogue, `kv_indices` as a `[C, 2048]` table, a flat
   576 B-row cache of any size, an `out` buffer under 2 GB, Triton >= 3.8 (`arch_info.gluon_dialect_supported`). A miss
   falls through to the existing kernels.
 - `configs/gfx950/gluon/attention/sparse_mla/DEFAULT.json`: new `_sparse_mla_fp8_h64` family,
@@ -47,8 +47,11 @@ faster than upstream's fastest arm while passing the numerics check on both draw
 
 ## API impact
 
-None. No new public function; `sparse_mla_fwd`'s signature and documented contract are
-unchanged. The docstring of `has_invalid` names the new route.
+No new public function and no new argument. One documented extension: `kv_indices` can be a
+`[C, K]` int32 table, where row c holds the ids of query c and -1 pads the row. With a table,
+`kv_indptr` is not read and can be None. Before this PR a 2-D `kv_indices` raised `ValueError`,
+so no existing call changes. A flat `kv_indices` runs exactly what it ran before. The table
+form is what proves, from the shape alone, that no row holds more than 2048 indices.
 
 ## Gating and fallback
 
@@ -256,8 +259,13 @@ op; the previous fp8 path is held at `7e-2` in the existing tests.
 
 ## Revision 2 (rebase and review fixes)
 
-Head `5db6b8ecd`, rebased on upstream main `18c13ef2a`. Changes since the first revision:
+Head `dcc5861cc`, rebased on upstream main `18c13ef2a`. Changes since the first revision:
 
+- **Row bound.** The first revision routed any flat list of C * 2048 indices, so a CSR with a
+  row above 2048 indices lost the rest of that row. `kv_indices` can now be a `[C, K]` table, and
+  only a `[C, 2048]` table runs the 64-head kernels. The shape proves the bound with no device
+  read, so the check is safe under graph capture. A flat list keeps the previous path. The
+  kernels take each row from its table position and no longer load `kv_indptr`.
 - The Triton 3.8 probe is `arch_info.gluon_dialect_supported` in `utils/_triton/arch_info.py`.
   The wrapper has no local copy.
 - `sparse_mla_fp8.relayout` takes an optional dtype and shape. The small kernel uses it in place
@@ -267,22 +275,25 @@ Head `5db6b8ecd`, rebased on upstream main `18c13ef2a`. Changes since the first 
   through 32-bit offsets. New test: `test_sparse_mla_fp8_h64_decode_wide_out`.
 - Kernel-module, helper and test docstrings are one or two sentences. Test inputs have an
   explicit dtype. The 64-head tests use the shared `reference()`, which now masks `-1` indices.
-- `bench_sparse_mla.py` counts only valid indices as gathered cache rows when rows are padded.
+- `bench_sparse_mla.py` passes the table with `--has_invalid` and counts only valid indices as
+  gathered cache rows.
 
 The full benchmark was run again at this head against upstream main `18c13ef2a` (MI355X, node
-crsuse2-m2m-v3-186, GPU 0, same image and harness, 3 blocks x 15 rounds). The tables below are
-from the first revision. The new run agrees with them:
+crsuse2-m2m-v3-186, GPU 0, no other load, same image and harness, 3 blocks x 15 rounds). The
+branch arm passes the `[C, 2048]` table and the main arms pass the same indices as a flat list.
+The tables below are from the first revision. Without the `kv_indptr` loads the kernels are
+0.3 to 1.2 us faster than in those tables and now match the Artemis pack kernels:
 
 | pool | T vs main fp8 dots, rotating geomean (min) | T vs main bf16 dots (min) | numerics, 8 row counts x 2 seeds |
 |---|---|---|---|
-| 151 MB | 1.631x (1.35x) | 1.985x (1.54x) | all pass |
-| 2.42 GB | 1.506x (1.25x) | 1.850x (1.48x) | all pass |
-| 4.29 GB | 1.510x (1.22x) | 1.827x (1.49x) | all pass |
+| 151 MB | 1.766x (1.42x) | 2.151x (1.62x) | all pass |
+| 2.42 GB | 1.610x (1.33x) | 1.974x (1.56x) | all pass |
+| 4.29 GB | 1.608x (1.32x) | 1.942x (1.55x) | all pass |
 
 ## Testing
 
-- [x] Unit tests added or updated (`test_sparse_mla.py`: 46 new cases, all pass; full
-  `test_sparse_mla.py` suite at head `5db6b8ecd`: 195 passed, 1 skipped (pre-existing arch skip))
+- [x] Unit tests added or updated (`test_sparse_mla.py`: 48 new cases, all pass; full
+  `test_sparse_mla.py` suite at head `dcc5861cc`: 197 passed, 1 skipped (pre-existing arch skip))
 - [x] Performance benchmarks run (tables above)
 - [ ] Tested on MI250X (not applicable: gfx950-only path)
 - [ ] Tested on MI300X (gfx942 keeps its path; the route never fires there)
@@ -320,13 +331,14 @@ python op_tests/op_benchmarks/triton/bench_sparse_mla.py --num_heads 64 --num_se
 
 ### Reviewed revision
 
-5db6b8ecdb2134a04664d832980b210a8eec910f
+dcc5861ccfbbf53c1c38bd8ac350ba9bf4365744
 
 ### Behavior and intent
 
-`sparse_mla_fwd` keeps its signature; one call pattern changes implementation: 64 query
+`sparse_mla_fwd` keeps its signature. `kv_indices` now also accepts a `[C, K]` table (a 2-D
+`kv_indices` raised `ValueError` before). One call pattern runs new kernels: 64 query
 heads, fp8 e4m3 q with a per-tensor scale, fp8_scalar `[slots, 576]` cache, fp8 dots,
-`has_invalid=True` with a `[C, 2048]` -1-padded top-k table, C in {1, 2, 4, 8, 12, 16, 24,
+`has_invalid=True` with `kv_indices` as a `[C, 2048]` -1-padded top-k table, C in {1, 2, 4, 8, 12, 16, 24,
 32}, flat 576 B-row cache of any size, gfx950, Triton >= 3.8. That call (GLM-5.2 FP8 TP8/EP8/DP8
 decode) previously ran the generic `_sparse_mla` kernel because the existing fp8 kernel is
 gated on `has_invalid=False`; it now runs three dedicated Gluon kernels that are 1.35-2.50x
@@ -336,9 +348,10 @@ call runs exactly what upstream main runs today.
 ### Validation and unverified scope
 
 Hardware: MI355X (gfx950), ROCm 7.2.4, Triton 3.8.0, torch 2.11.0+rocm7.2, AITER base
-`18c13ef2a`. Commands: `pytest -q op_tests/triton_tests/attention/test_sparse_mla.py` (195
-passed, 1 skipped: pre-existing arch skip; the new `-k h64` tests are 46 of them, including
-16 `_big_pool` cases on 2 GB and 4 GB spans and one `_wide_out` case) and
+`18c13ef2a`. Commands: `pytest -q op_tests/triton_tests/attention/test_sparse_mla.py` (197
+passed, 1 skipped: pre-existing arch skip; the new `-k h64` tests are 48 of them, including
+16 `_big_pool` cases on 2 GB and 4 GB spans, one `_wide_out` case, a flat padded list and a
+flat list with an uneven row) and
 `python op_tests/op_benchmarks/triton/bench_sparse_mla.py --num_heads 64 --num_seqs 1 2 4 8 12 16 24 32 --has_invalid`.
 Device time by CUDA-graph replay (rotating and hot inputs, ABBA, 3 x 15 rounds) against
 upstream main's fp8 and bf16 paths, in-process and on a separate unmodified copy of upstream
@@ -358,8 +371,8 @@ gains one new top-level family `_sparse_mla_fp8_h64` with keys `M_1`, `M_2`, `M_
 `M_12`, `M_16`, `M_24`, `M_32` (row count C); only `_h64_decode_config` in `sparse_mla.py`
 reads that family, and only after every contract check listed above passes. The existing
 `_sparse_mla` entry in the same file is untouched (diff shows additions only), so bf16-q,
-bf16-dot, H != 64, `has_invalid=False` and non-listed-C calls select what they did
-before: `test_sparse_mla_fp8_h64_fallback` asserts that four such calls do not route and stay
+bf16-dot, H != 64, `has_invalid=False`, non-listed-C and every flat-`kv_indices` call select what they did
+before: `test_sparse_mla_fp8_h64_fallback` asserts that five such calls do not route and stay
 correct, the full existing `test_sparse_mla.py` suite passes unchanged, and the eager timing
 of four not-routed calls matches upstream main within noise (Performance, eager table).
 
@@ -372,7 +385,9 @@ of four not-routed calls matches upstream main within noise (Performance, eager 
   offset is past buffer_load's signed 32-bit range and, at 4 GB, past the uint32 slot-offset
   forms of rows 2 and 8), `test_sparse_mla_fp8_h64_out_buffer` (caller-provided `out` with
   strides), `test_sparse_mla_fp8_h64_decode_wide_out` (an `out` that spans more than 2 GB is
-  not routed and stays correct) and `test_sparse_mla_fp8_h64_fallback` (four contracts that
+  not routed and stays correct) `test_sparse_mla_fp8_h64_decode_uneven_rows` (a flat list with C * 2048
+  indices and one row above 2048 keeps the previous path and reads the whole row) and
+  `test_sparse_mla_fp8_h64_fallback` (five contracts, one of them a flat padded list, that
   must not route and must stay correct). The existing tests never reach the new kernels (they
   use bf16 q or `has_invalid=False`), so this coverage is not redundant. One shared helper
   changed: `reference()` now masks `-1` indices, which no existing test passes.

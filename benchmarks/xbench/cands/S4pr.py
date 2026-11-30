@@ -61,12 +61,12 @@ def _main():
     return _MAIN
 
 
-def _call(fwd, dp):
+def _call(fwd, dp, table=False):
     def build(inp):
         q, kv, slots = inp["query"], inp["kv"], inp["slots"]
         m = q.shape[0]
         indptr = torch.arange(0, (m + 1) * TOPK, TOPK, dtype=torch.int32, device=q.device)
-        flat = slots.reshape(-1)
+        flat = slots if table else slots.reshape(-1)  # the branch routes a [m, 2048] table
         one = torch.ones(1, dtype=torch.float32, device=q.device)
         u8 = kv.view(torch.uint8)
 
@@ -84,7 +84,7 @@ def _branch():
 
 
 def arms(shape):
-    return {"T": _call(_branch, "fp8"), "Bm2": _call(lambda: _main().sparse_mla_fwd, "fp8"),
+    return {"T": _call(_branch, "fp8", table=True), "Bm2": _call(lambda: _main().sparse_mla_fwd, "fp8"),
             "Bm1": _call(lambda: _main().sparse_mla_fwd, "bf16"), "Tpk": base._T(shape)}
 
 
