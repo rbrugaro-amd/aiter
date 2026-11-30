@@ -84,7 +84,7 @@ def rotate(shape):
     return ["query", "slots"]          # KV pool shared (it is the serving working set)
 
 
-def gen(shape, seed):
+def gen(shape, seed, device="cuda"):
     if shape["prof"] == "mx":
         import glm52__sparse_paged_mla as sp
         key = f"tp{shape['tp']}m{shape['m']}"
@@ -96,7 +96,7 @@ def gen(shape, seed):
     sp._POOL = shape["pool"]
     sp._HEADS = dict(sp._HEADS)
     sp._HEADS[shape["tp"]] = shape["H"]
-    d = sp.make_inputs(key, seed, "cuda")
+    d = sp.make_inputs(key, seed, device)
     q = d["query"]
     kv = d.get("kv_cache", d.get("cache"))
     slots = d.get("selected_slots", d.get("slots"))

@@ -1,6 +1,6 @@
 # [Triton/Gluon] sparse_mla_fwd: 64-head fp8 decode kernels for GLM-5.2 EP8 on gfx950
 
-Branch: `sparse-mla-decode-gfx950` (fork `rbrugaro-amd/aiter`), base upstream/main `ca7cfa1c3`, head `24b3a0468`.
+Branch: `sparse-mla-decode-gfx950` (fork `rbrugaro-amd/aiter`), base upstream/main `ca7cfa1c3`, head `5db6b8ecd`.
 
 ## Summary
 
@@ -36,15 +36,16 @@ faster than upstream's fastest arm and numerically passing on both seeds.
   config lookup), `_sparse_mla_fwd_gfx950_fp8_h64` (launcher), route in `sparse_mla_fwd`
   gated on gfx950, fp8_scalar, fp8 dots, fp8 q, `has_invalid`, 512/64 geometry, no
   `kv_splits`/`skip_reduce`/`return_lse`/sink/extra/epilogue, C * 2048 indices, a flat
-  576 B-row cache of any size, Triton >= 3.8 (`_gluon_supported`, same probe as
-  `fused_gdn_decode_qkvz._gluon_supported`). A miss falls through to the existing kernels.
+  576 B-row cache of any size, an `out` buffer under 2 GB, Triton >= 3.8 (`arch_info.gluon_dialect_supported`). A miss
+  falls through to the existing kernels.
 - `configs/gfx950/gluon/attention/sparse_mla/DEFAULT.json`: new `_sparse_mla_fp8_h64` family,
   one entry per row count (`M_1` ... `M_32`) with the kernel name and the partials/merge knobs.
 - `op_tests/triton_tests/attention/test_sparse_mla.py`: `test_sparse_mla_fp8_h64_decode`
   (8 row counts x 3 draws: benign, wide-magnitude q with clustered keys and 5% holes,
   non-unit q/cache scales; one empty row), `..._big_pool` (8 row counts x pools spanning
   2 GB and 4 GB, live rows at the end of the pool: the 64-bit global-offset arm, and past
-  2^32 B the int64 slot-offset form), `..._out_buffer`, `..._fallback` (rows=3, bf16 q,
+  2^32 B the int64 slot-offset form), `..._out_buffer`, `..._wide_out` (an `out` that spans more than 2 GB is not routed),
+  `..._fallback` (rows=3, bf16 q,
   bf16 dots, no sentinels keep the previous path and stay correct).
 - `op_tests/op_benchmarks/triton/bench_sparse_mla.py`: `--has_invalid` builds -1-padded
   `topk`-wide rows so the benchmark can reach the new path (`--num_heads 64 --has_invalid`).
@@ -57,7 +58,7 @@ unchanged. The docstring of `has_invalid` names the new route.
 ## Gating and fallback
 
 Same style as `fused_gdn_decode_qkvz` / `paged_attention_output_gate`: a cached
-`_gluon_supported()` version probe (Triton >= 3.8). Below that, or for any shape / contract the
+`arch_info.gluon_dialect_supported()` version probe (Triton >= 3.8). Below that, or for any shape / contract the
 kernels do not take, `sparse_mla_fwd` runs exactly what upstream main runs today.
 
 Cache size: caches within buffer_load's signed 32-bit offset range gather with buffer loads;
@@ -262,13 +263,38 @@ op; the previous fp8 path is held at `7e-2` in the existing tests.
 | 32 | 4.29 GB | 0 | PASS 0.0045 0.00e+00 | PASS 0.0045 0.00e+00 | PASS 0.0272 0.00e+00 | PASS 0.0062 0.00e+00 |
 | 32 | 4.29 GB | 100 | PASS 0.0123 0.00e+00 | PASS 0.0123 0.00e+00 | FAIL 0.0628 1.26e-04 | PASS 0.0183 0.00e+00 |
 
+## Revision 2 (rebase and review fixes)
+
+Head `5db6b8ecd`, rebased on upstream main `18c13ef2a`. Changes since the first revision:
+
+- The Triton 3.8 probe is `arch_info.gluon_dialect_supported` in `utils/_triton/arch_info.py`.
+  The wrapper has no local copy.
+- `sparse_mla_fp8.relayout` takes an optional dtype and shape. The small kernel uses it in place
+  of its own reinterpret switch.
+- The panel kernel imports `_wide_query_scores` from the split kernel.
+- An `out` buffer that spans 2 GB or more keeps the previous path, because the kernels store
+  through 32-bit offsets. New test: `test_sparse_mla_fp8_h64_decode_wide_out`.
+- Kernel-module, helper and test docstrings are one or two sentences. Test inputs have an
+  explicit dtype. The 64-head tests use the shared `reference()`, which now masks `-1` indices.
+- `bench_sparse_mla.py` counts only valid indices as gathered cache rows when rows are padded.
+
+The full benchmark was run again at this head against upstream main `18c13ef2a` (MI355X, node
+crsuse2-m2m-v3-186, GPU 0, same image and harness, 3 blocks x 15 rounds). The tables below are
+from the first revision. The new run agrees with them:
+
+| pool | T vs main fp8 dots, rotating geomean (min) | T vs main bf16 dots (min) | numerics, 8 row counts x 2 seeds |
+|---|---|---|---|
+| 151 MB | 1.631x (1.35x) | 1.985x (1.54x) | all pass |
+| 2.42 GB | 1.506x (1.25x) | 1.850x (1.48x) | all pass |
+| 4.29 GB | 1.510x (1.22x) | 1.827x (1.49x) | all pass |
+
 ## Testing
 
 - [x] Unit tests added or updated (`test_sparse_mla.py`: 46 new cases, all pass; full
-  `test_sparse_mla.py` suite: 187 passed, 2 skipped (pre-existing arch skips))
+  `test_sparse_mla.py` suite at head `5db6b8ecd`: 195 passed, 1 skipped (pre-existing arch skip))
 - [x] Performance benchmarks run (tables above)
 - [ ] Tested on MI250X (not applicable: gfx950-only path)
-- [ ] Tested on MI300X (gfx942 keeps its path; `_gluon_supported`/route never fires there)
+- [ ] Tested on MI300X (gfx942 keeps its path; the route never fires there)
 
 ## Documentation
 
@@ -312,7 +338,7 @@ Kernels ported from the Artemis kernel packs, `glm52_fp8_ep8/sparse_paged_mla_xl
 
 ### Reviewed revision
 
-24b3a04687698f340f0c3d14bb11af2e7c4d3494
+5db6b8ecdb2134a04664d832980b210a8eec910f
 
 ### Behavior and intent
 
@@ -328,15 +354,15 @@ call runs exactly what upstream main runs today.
 ### Validation and unverified scope
 
 Hardware: MI355X (gfx950), ROCm 7.2.4, Triton 3.8.0, torch 2.11.0+rocm7.2, AITER base
-`ca7cfa1c3`. Commands: `pytest -q op_tests/triton_tests/attention/test_sparse_mla.py` (187
-passed, 2 skipped: pre-existing arch skips; the new `-k h64` tests are 46 of them, including
-16 `_big_pool` cases on 2 GB and 4 GB spans) and
+`18c13ef2a`. Commands: `pytest -q op_tests/triton_tests/attention/test_sparse_mla.py` (195
+passed, 1 skipped: pre-existing arch skip; the new `-k h64` tests are 46 of them, including
+16 `_big_pool` cases on 2 GB and 4 GB spans and one `_wide_out` case) and
 `python op_tests/op_benchmarks/triton/bench_sparse_mla.py --num_heads 64 --num_seqs 1 2 4 8 12 16 24 32 --has_invalid`.
 Device time by CUDA-graph replay (rotating and hot inputs, ABBA, 3 x 15 rounds) against
 upstream main's fp8 and bf16 paths, in-process and on a separate unmodified copy of upstream
 main (Performance tables); numerics vs an fp32 reference on seeds 0 and 100 (Numerics table);
 eager wall time of routed and not-routed calls. `black --check` and `ruff check` pass (ruff
-0.17.5; CI pins 0.16.0). Large pools (2.42 GB and 4.29 GB) are timed and checked in the Performance and Numerics
+0.16.0, the CI pin). The benchmark was run again at this head (Revision 2). Large pools (2.42 GB and 4.29 GB) are timed and checked in the Performance and Numerics
 sections. Unverified: Triton 3.9 (`_HAS_REINTERPRET` branch is the same switch
 `sparse_mla_fp8.py` uses; not executed), architectures other than gfx950 (route never fires,
 not executed), non-unit q/cache scales are tested for correctness but not benchmarked, and
@@ -363,9 +389,11 @@ of four not-routed calls matches upstream main within noise (Performance, eager 
   counts x pools spanning 2 GB and 4 GB with the live rows at the end, so every gathered
   offset is past buffer_load's signed 32-bit range and, at 4 GB, past the uint32 slot-offset
   forms of rows 2 and 8), `test_sparse_mla_fp8_h64_out_buffer` (caller-provided `out` with
-  strides) and `test_sparse_mla_fp8_h64_fallback` (four contracts that must not route and
-  must stay correct). The existing tests never reach the new kernels (they use
-  bf16 q or `has_invalid=False`), so this coverage is not redundant; no existing test changed.
+  strides), `test_sparse_mla_fp8_h64_decode_wide_out` (an `out` that spans more than 2 GB is
+  not routed and stays correct) and `test_sparse_mla_fp8_h64_fallback` (four contracts that
+  must not route and must stay correct). The existing tests never reach the new kernels (they
+  use bf16 q or `has_invalid=False`), so this coverage is not redundant. One shared helper
+  changed: `reference()` now masks `-1` indices, which no existing test passes.
 - `op_tests/op_benchmarks/triton/bench_sparse_mla.py`: adds `--has_invalid`, which builds
   -1-padded `topk`-wide rows so the benchmark can reach the new route; default behavior is
   unchanged.

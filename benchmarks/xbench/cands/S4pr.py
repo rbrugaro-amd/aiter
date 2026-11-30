@@ -39,7 +39,13 @@ _ONLY = os.environ.get("S4_ONLY")
 if _ONLY:
     SHAPES = [s for s in SHAPES if s["label"] in _ONLY.split(",")]
 
-rotate, gen = base.rotate, base.gen
+rotate = base.rotate
+
+
+def gen(shape, seed):
+    # The large pools are drawn on the CPU: their fp32 draw does not fit on a GPU that a
+    # co-resident server has filled. CPU and GPU generators give different draws.
+    return base.gen(shape, seed, "cpu" if shape["pool"] > base.SMALL else "cuda")
 
 _MAIN = None
 
