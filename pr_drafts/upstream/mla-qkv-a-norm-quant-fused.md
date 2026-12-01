@@ -4,7 +4,9 @@ Adds `aiter.ops.triton.fusions.fused_mla_qkv_a_proj_rmsnorm`: one op for the MLA
 chain `per-1x128 FP8 quant -> gemm_a8w8_blockscale_bpreshuffle -> fused_qk_rmsnorm` on a
 fused `q_a | kv_a | k_pe` weight (GLM-5.x, DeepSeek-V3 style attention). Gluon, gfx950,
 decode batch sizes M in {1, 2, 4, 8, 16, 32}. 1.58x-1.81x (4.8x at M=2) device time versus
-the AITER chain SGLang runs today, with rotating inputs; numerics match the chain.
+the AITER chain SGLang runs today, with rotating inputs; numerics match the chain. Against the
+existing Triton pair `gemm_a16w8_blockscale_preshuffle` + `fused_reduce_rms_fp8_group_quant` it is
+1.40x-1.61x with that pair's fastest tile, and 12x-75x with its installed config (Revision 2).
 
 ## Motivation
 
@@ -38,7 +40,7 @@ that cancelling partial sums do not lose precision (see Numerics).
 
 API impact: one new op. No existing op changes. The op follows the
 `fused_gdn_prefill_qkvz` / `paged_attention_output_gate_group_fp8_quant` precedent:
-same `_arch_supported` / `_gluon_supported` (Triton >= 3.8) gates, same
+the gfx950 and Triton >= 3.8 gates (`arch_info.gluon_dialect_supported`), the same
 `<op>_supported(...) -> (bool, reason)` probe, lazy import of the Gluon kernels inside the
 host launchers so the module imports on any platform, kernels under
 `_gluon_kernels/gfx950/<wrapper folder>/`, config under `configs/gfx950/gluon/`.
@@ -171,16 +173,60 @@ M 1..32:
 | B1 / B2 AITER chain | pass, 6/6 | pass, 6/6 |
 
 A and the AITER chain produce the same max_abs error against the reference at every shape
-and seed (e.g. M = 8 seed 100: q 0.0258, kv 0.0132, k_pe 6.2e-5 for both); the unit test
-`test_matches_aiter_chain` checks A against the chain directly. The same schedules with
+and seed (e.g. M = 8 seed 100: q 0.0258, kv 0.0132, k_pe 6.2e-5 for both); the first revision had a unit test for this,
+removed in review as redundant with the reference test. The same schedules with
 bf16/fp16 split-K partials fail the cancellation draw at 5 of 6 M (max_abs 0.05-0.41 vs
 0.03 tolerance), which is why the partials are fp32.
+
+## Revision 2 (rebase and review fixes)
+
+Head `0e0b3f823`, rebased on upstream main `b507aa4b8`.
+
+**Comparison with the existing Triton pair.** `gemm_a16w8_blockscale_preshuffle(prequant=True,
+skip_reduce=True)` followed by `fused_reduce_rms_fp8_group_quant` does the same work in two launches
+(it also returns q in FP8). The first revision did not compare with it. Device time, CUDA-graph
+replay, rotating inputs, MI355X, GLM-5.2 shape (N 2624, K 6144),
+`bench_fused_mla_qkv_a_proj_rmsnorm.py --baseline`:
+
+| M | this op us | pair, installed config us | pair, fastest tile us | this op vs fastest pair |
+|---:|---:|---:|---:|---:|
+| 1 | 5.96 | 107.58 | 8.36 | 1.40x |
+| 2 | 6.28 | 90.80 | 9.02 | 1.44x |
+| 4 | 6.25 | 91.17 | 9.20 | 1.47x |
+| 8 | 6.74 | 91.23 | 9.49 | 1.41x |
+| 16 | 6.95 | 80.94 | 10.67 | 1.53x |
+| 32 | 8.13 | 605.77 | 13.12 | 1.61x |
+
+- The installed config of the GEMM for this shape is slow with `prequant=True` (1 warp, 4 or 8
+  splits). The "fastest tile" column is the best of a sweep of BLOCK_SIZE_M/N, NUM_KSPLIT and
+  num_warps over the whole pair (84 candidates for each M): BLOCK_SIZE_N 64, NUM_KSPLIT 24, 2 warps
+  up to M 16, and 128 / 24 / 4 warps at M 32.
+- The pair takes any M. This op takes M in {1, 2, 4, 8, 16, 32} only: each schedule is built for
+  its own row count (the M 1 and M 2 schedules also run the other of the two, and M 8 and M 16
+  likewise; no schedule runs another M).
+- Outputs agree: the largest relative difference between the pair and this op on q, kv and k_pe is
+  7e-3 over the six M.
+
+Other changes since the first revision:
+
+- The kernels call `_packed_offset`, `_axes3` and `_quantize_block` in place of local copies.
+- The finish takes its q vector width and warp count from the config. The unused `packed` keys are
+  removed. The `_finish` and `_m32_project` trace names carry their config constexprs.
+- The Triton 3.8 probe is `arch_info.gluon_dialect_supported`.
+- The invalid-input test checks platform support first. A second shape (q 1536, K 7168) is tested.
+  `test_determinism` and `test_matches_aiter_chain` are removed.
+- The benchmark imports the test's input generator and logs through `aiter.logger`.
+- Module and probe docstrings are short. The README gives the measured bandwidth.
+
+Not changed: the config keeps one schedule for each exact M, and there is no tuner entry. The
+schedule keys select between code paths that are valid only in the listed combinations, so they are
+not a space the tuner can sweep.
 
 ## Testing
 
 - [x] Unit tests added: `op_tests/triton_tests/fusions/test_fused_mla_qkv_a_proj_rmsnorm.py`
-  (23 tests: 18 reference cases = 6 M x 3 draws, 3 chain comparisons, determinism, support
-  predicate). 23 passed on MI355X, Triton 3.8.0, 7.4 s.
+  (31 tests: 18 reference cases = 6 M x 3 draws, 12 at a second shape (q 1536, K 7168; M 1, 2, 8,
+  16 x 3 draws), support predicate). 31 passed on MI355X, Triton 3.8.0, 5.6 s.
 - [x] Performance benchmarks run (tables above).
 - [ ] Tested on MI250X / MI300X: not applicable, gfx950-only op; the gate returns
   `(False, reason)` elsewhere and the test skips.
@@ -210,7 +256,7 @@ python op_tests/op_benchmarks/triton/bench_fused_mla_qkv_a_proj_rmsnorm.py --bas
 
 ### Reviewed revision
 
-0393961b4b5d5dc6abde9e30b6446a34471787ec
+0e0b3f82353da1265fadca5608a34da6b63fdbf9
 
 ### Behavior and intent
 
@@ -226,17 +272,17 @@ numerics to the chain.
 ### Validation and unverified scope
 
 Hardware: MI355X (gfx950), ROCm 7.2.4, Triton 3.8.0, torch 2.11.0+rocm7.2, AITER base
-`ca7cfa1c3`. Commands: `pytest op_tests/triton_tests/fusions/test_fused_mla_qkv_a_proj_rmsnorm.py`
-(23 passed: 6 M x 3 draws vs an fp64 reference incl. cancellation and wide-magnitude draws,
-3 direct comparisons against the AITER chain, determinism, support predicate) and
+`b507aa4b8`. Commands: `pytest op_tests/triton_tests/fusions/test_fused_mla_qkv_a_proj_rmsnorm.py`
+(31 passed: 6 M x 3 draws vs an fp64 reference incl. cancellation and wide-magnitude draws,
+4 M x 3 draws at a second shape, support predicate) and
 `python op_tests/op_benchmarks/triton/bench_fused_mla_qkv_a_proj_rmsnorm.py --baseline`
-(1.68-1.90x, 5.07x at M = 2). Device time also measured by CUDA-graph replay with rotating
+(1.40-1.61x against the Triton pair with its fastest tile; Revision 2 table). Device time also measured by CUDA-graph replay with rotating
 inputs, ABBA order, 3 x 15 rounds, against the chain on this branch and on a separate copy of
 upstream main (tables in Performance). `black --check` and `ruff check` (0.16.0) pass.
 Unverified: architectures other than gfx950 (the gate returns `(False, reason)` and the tests
 skip), Triton < 3.8 (gate returns `False`; not executed), CU counts other than 256 (schedules
-tuned on 256 CU, no CU tree), widths other than N = 2624 / K = 6144 (the gate accepts K, q and
-kv multiples of 128 but only the GLM-5.2 shape was measured), and end-to-end serving (no AITER
+tuned on 256 CU, no CU tree), widths other than the two tested shapes (the gate accepts K, q and
+kv multiples of 128; GLM-5.2 is tested and timed, q 1536 / K 7168 is tested at M 1, 2, 8, 16), and end-to-end serving (no AITER
 or SGLang code calls the op yet).
 
 ### PR-specific question
@@ -247,8 +293,9 @@ unrelated shapes keep their previous selection? The new file
 new op through `resolve_config_dir("fusions", "fused_mla_qkv_a_proj_rmsnorm", backend="gluon")`,
 and its keys are the decode row counts `M_1`, `M_2`, `M_4`, `M_8`, `M_16`, `M_32`; an M
 without a key makes `fused_mla_qkv_a_proj_rmsnorm_supported` return `(False, reason)` and the
-caller keeps its chain (`test_supported_reasons` covers this). No existing config file or
-config directory is modified, so no other op's selection can change; the chain kernels
+caller keeps its chain (`test_unsupported_calls_report_reason` covers this). No existing config file or
+config directory is modified, so no other op's selection can change. One shared helper is new,
+`gluon_dialect_supported` in `utils/_triton/arch_info.py`, which no existing code calls; the chain kernels
 (`gemm_a8w8_blockscale_bpreshuffle`, `fused_qk_rmsnorm`) measured identical device time on
 this branch and on the upstream-main copy (Performance, baseline cross-check table).
 
@@ -257,11 +304,12 @@ this branch and on the upstream-main copy (Performance, baseline cross-check tab
 - `op_tests/triton_tests/fusions/test_fused_mla_qkv_a_proj_rmsnorm.py` (new): the only test
   of the new op. It checks the fused output against an fp64 reference on benign, cancellation
   and wide-magnitude draws at every supported M (the cancellation draw is what exposes
-  low-precision split-K partials), agreement with the existing AITER chain, run-to-run
-  determinism, and the reasons returned by the support predicate. No existing test exercises
+  low-precision split-K partials), the same check at a second shape (q 1536, K 7168), and the
+  reasons returned by the support predicate, with a platform guard so it skips off gfx950. No existing test exercises
   a fused GEMM + dual RMSNorm, so none of this is redundant.
 - `op_tests/op_benchmarks/triton/bench_fused_mla_qkv_a_proj_rmsnorm.py` (new): benchmark
-  script for the op with `--baseline` running the AITER chain on the same buffers; it is the
-  reproducer for the Performance tables and follows `bench_fused_gdn_decode_qkvz.py`.
+  script for the op. `--baseline` runs the Triton pair `gemm_a16w8_blockscale_preshuffle` +
+  `fused_reduce_rms_fp8_group_quant` on the same buffers, with the installed config and with its
+  fastest tile; it is the reproducer for the Revision 2 table and follows `bench_fused_gdn_decode_qkvz.py`.
 
 🤖 Generated with [Claude Code](https://claude.com/claude-code)

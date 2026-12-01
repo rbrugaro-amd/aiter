@@ -116,6 +116,23 @@ padded (-1) slots, cancellation (x = [a, -a], weight halves equal up to 1/128 nu
 cell (max k/q error 0.016 x amax). The unfused chain passes k and q but its bf16 gate GEMM (`tgemm`, N = 32,
 K = 6144) leaves 8-15% of gate weights beyond rtol 1e-2 on benign draws; the fused op's fp32 split-K gate does not.
 
+## Revision 2 (rebase and review fixes)
+
+Head `6725b6257`, rebased on upstream main `b507aa4b8`. Changes since the first revision:
+
+- A padded row (slot < 0) can hold any position. The finish clamps it to the rotary tables before the
+  cos/sin loads, in the query and the key path, as `csrc/kernels/cache_kernels.cu` does.
+- Supplied `q_out` and `weights_out` are checked for shape, dtype, device and contiguity. A bad buffer
+  raises `ValueError`.
+- The support probe accepts 32 or 64 index heads only (0 passed before). It also requires `cos_cache`
+  and `sin_cache` to have the same row count.
+- `bench_dsa_indexer_prepare.py` draws the cache slots from the selected `--pages`.
+- The Triton 3.8 probe is `arch_info.gluon_dialect_supported`. The module docstrings are short.
+
+Tests: 45 passed (40 before). The benchmark was run again at this head on MI355X (node
+crsuse2-m2m-v3-186, GPU 1): 5.71 / 5.79 / 6.44 / 6.29 / 7.42 / 8.73 us for 1 / 2 / 4 / 8 / 16 / 32 rows,
+3.6x to 5.3x against the unfused aiter chain. The tables above are from the first revision.
+
 ## Testing
 
 - [x] Unit tests added or updated
@@ -142,7 +159,7 @@ None.
 
 ### Reviewed revision
 
-2c285e7d7509b082185ebf969c66943f80ac0760
+6725b62578f10e6cb058d14ae0f0259be36b176d
 
 ### Behavior and intent
 
@@ -153,11 +170,14 @@ and also produces exactly rounded fp32 gate weights where the chain's bf16 GEMM 
 ### Validation and unverified scope
 
 Commands (gfx950, Triton 3.8.0, torch 2.11.0+rocm7.2):
-- `python -m pytest op_tests/triton_tests/attention/test_dsa_indexer_prepare.py -q`: 40 passed.
+- `python -m pytest op_tests/triton_tests/attention/test_dsa_indexer_prepare.py -q`: 45 passed at head `6725b6257`
+  (rebased on upstream main `b507aa4b8`).
 - `python op_tests/op_benchmarks/triton/bench_dsa_indexer_prepare.py --eager` and `--key-only --eager`: tables above.
 - Independent graph-replay A/B of the op against the chain from upstream main `ca7cfa1c3` in a separate process
   (14 cells, 3 + 2 blocks; tables above) and a numerics pass on 14 shapes x 4 draws.
-- `black --check` and `ruff check` on the five changed files: clean.
+- `black --check` and `ruff check` (0.16.0) on the changed files: clean.
+- `python op_tests/op_benchmarks/triton/bench_dsa_indexer_prepare.py` at this head: 5.7 to 8.7 us for 1 to 32
+  rows, 3.6x to 5.3x against the chain (Revision 2).
 Unverified: gfx942 / gfx1250 (the op rejects them); heads = 64 is accepted by `_supported` but was only tested with
 32 heads; T > 32 is rejected and was not measured; the baseline's `layernorm2d_fwd` module was built against the
 CK tree of the benchmark image, not the pinned submodule (affects only the key-only baseline timing, not the op).
@@ -169,14 +189,16 @@ previous selection? The new file `configs/gfx950/gluon/attention/dsa_indexer_pre
 `dsa_indexer_prepare.py` (`resolve_config_dir("attention", "DSA_INDEXER_PREPARE", backend="gluon")`). Its keys are
 the row buckets `full.M_LEQ_2 / M_LEQ_4 / M_LEQ_8 / M_LEQ_16 / any` (T = 1-2, 3-4, 5-8, 9-16, 17-32) and
 `key_only.any`, selected with `select_leq_config` on the token count. No existing config file, loader or op is
-touched, so no other shape or op can change selection; `git diff --stat ca7cfa1c3` shows only the five new files.
+touched, so no other shape or op can change selection. The diff has the five new files and one shared helper,
+`gluon_dialect_supported` in `utils/_triton/arch_info.py`, which no existing code calls.
 
 ### Changed op tests
 
 - `op_tests/triton_tests/attention/test_dsa_indexer_prepare.py` (new): reference self-tests; full and key-only
   correctness at 1, 2, 3, 4, 8, 12, 16, 32 rows x benign and cancellation draws with padded slots; cache layout
   against `indexer_k_quant_and_cache(preshuffle=True)`; pad rows skip the cache write; int64 vs 32-bit addressing
-  bit-equality on a 2 GiB cache; preallocated outputs; determinism; `_supported` rejections. Not redundant: no
+  bit-equality on a 2 GiB cache; preallocated outputs; rejected outputs (shape, dtype, strides); padded rows with out-of-range positions,
+  full and key-only; determinism; `_supported` rejections, with the head count and the rotary table rows. Not redundant: no
   other test covers a fused projection + indexer epilogue.
 - `op_tests/op_benchmarks/triton/bench_dsa_indexer_prepare.py` (new): rotating-buffer graph benchmark of the fused
   op against the unfused aiter chain, `--key-only` and `--eager` options.
