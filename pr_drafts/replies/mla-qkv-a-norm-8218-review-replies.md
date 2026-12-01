@@ -1,8 +1,6 @@
 # PR ROCm/aiter#8218: replies to the review
 
-Head after this work: `0e6c581c9bd28606bf6f6e2c65591b5110b98f2b` (rebased on upstream main `b507aa4b8`).
-The AI `Co-Authored-By` lines are removed from all five commits. The code is the same as at `0e0b3f823`.
-PR body to paste: `pr_drafts/upstream/mla-qkv-a-norm-quant-fused.md`.
+Head after this work: `0e6c581c9bd28606bf6f6e2c65591b5110b98f2b` (rebased on upstream main `b507aa4b8`). The AI `Co-Authored-By` lines are removed from all five commits. The code is the same as at `0e0b3f823`. PR body to paste: `pr_drafts/upstream/mla-qkv-a-norm-quant-fused.md`.
 
 ## 1. Reply to the review of @Boss2002n
 
