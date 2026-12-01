@@ -180,7 +180,7 @@ bf16/fp16 split-K partials fail the cancellation draw at 5 of 6 M (max_abs 0.05-
 
 ## Revision 2 (rebase and review fixes)
 
-Head `0e0b3f823`, rebased on upstream main `b507aa4b8`.
+Head `0e6c581c9`, rebased on upstream main `b507aa4b8`.
 
 **Comparison with the existing Triton pair.** `gemm_a16w8_blockscale_preshuffle(prequant=True,
 skip_reduce=True)` followed by `fused_reduce_rms_fp8_group_quant` does the same work in two launches
@@ -198,9 +198,10 @@ replay, rotating inputs, MI355X, GLM-5.2 shape (N 2624, K 6144),
 | 32 | 8.13 | 605.77 | 13.12 | 1.61x |
 
 - The installed config of the GEMM for this shape is slow with `prequant=True` (1 warp, 4 or 8
-  splits). The "fastest tile" column is the best of a sweep of BLOCK_SIZE_M/N, NUM_KSPLIT and
-  num_warps over the whole pair (84 candidates for each M): BLOCK_SIZE_N 64, NUM_KSPLIT 24, 2 warps
-  up to M 16, and 128 / 24 / 4 warps at M 32.
+  splits). The "fastest tile" column is from our own sweep, not from the AITER tuner: we timed the
+  whole pair for BLOCK_SIZE_M/N, NUM_KSPLIT and num_warps (84 candidates for each M). The result is
+  BLOCK_SIZE_N 64, NUM_KSPLIT 24, 2 warps up to M 16, and 128 / 24 / 4 warps at M 32. These tiles
+  are in the benchmark script only. They are not installed in `configs/`.
 - The pair takes any M. This op takes M in {1, 2, 4, 8, 16, 32} only: each schedule is built for
   its own row count (the M 1 and M 2 schedules also run the other of the two, and M 8 and M 16
   likewise; no schedule runs another M).
@@ -220,7 +221,8 @@ Other changes since the first revision:
 
 Not changed: the config keeps one schedule for each exact M, and there is no tuner entry. The
 schedule keys select between code paths that are valid only in the listed combinations, so they are
-not a space the tuner can sweep.
+not a space the tuner can sweep. The op follows the Gluon ops that keep named schedules under
+`configs/gfx950/gluon/` (for example `fused_gdn_decode_qkvz`, `kda_decode`).
 
 ## Testing
 
@@ -256,7 +258,7 @@ python op_tests/op_benchmarks/triton/bench_fused_mla_qkv_a_proj_rmsnorm.py --bas
 
 ### Reviewed revision
 
-0e0b3f82353da1265fadca5608a34da6b63fdbf9
+0e6c581c9bd28606bf6f6e2c65591b5110b98f2b
 
 ### Behavior and intent
 
@@ -311,5 +313,3 @@ this branch and on the upstream-main copy (Performance, baseline cross-check tab
   script for the op. `--baseline` runs the Triton pair `gemm_a16w8_blockscale_preshuffle` +
   `fused_reduce_rms_fp8_group_quant` on the same buffers, with the installed config and with its
   fastest tile; it is the reproducer for the Revision 2 table and follows `bench_fused_gdn_decode_qkvz.py`.
-
-🤖 Generated with [Claude Code](https://claude.com/claude-code)
