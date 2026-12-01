@@ -133,7 +133,7 @@ Thread: https://github.com/ROCm/aiter/pull/8218#discussion_r4621892426
 **A. Must-fix 1 and 2: keep this op, or change direction.**
 The new measurement changes the picture. The existing Triton pair, with a tuned tile, is within 1.4x to 1.6x of this op, and it takes every M. Against the installed config the gap is 12x to 75x, but that is a config problem, not a kernel problem. The reviewer's two must-fix items ask for a tunable backend of the existing wrappers. This op cannot become that without new kernels, because its schedules are exact-M ports. The options:
 1. Keep the PR as a separate op, with the replies drafted above. The reviewer may not accept "not changed" on must-fix 2.
-2. Open a small PR with a tuned config for the existing pair at the GLM-5.2 shape. It gives AITER a 9x to 46x gain on that path with no new kernel. Keep or close #8218 after that.
+2. Open a small PR with a tuned config for the existing pair at the GLM-5.2 shape. It gives AITER an 8x to 46x gain on that path with no new kernel. The shared config also serves prequant=False calls, so that tile must be checked there too. Keep or close #8218 after that.
 3. Both: keep #8218 as the faster option and also send the config.
 The replies in section 1 assume option 1.
 
