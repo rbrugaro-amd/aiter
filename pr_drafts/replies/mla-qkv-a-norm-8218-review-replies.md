@@ -24,7 +24,7 @@ You are right that the first revision did not compare with that pair. I measured
 | 32 | 8.13 | 605.77 | 13.12 | 1.61x |
 
 Notes on these numbers:
-- The installed config of the GEMM is slow at this shape with `prequant=True`. I think the reason is that the tuner entry of this GEMM times `prequant=False` only.
+- "Installed config" is `DEFAULT.json` of `gemm_a16w8_blockscale_preshuffled` on main `b507aa4b8`. Main has a tuned file for the DeepSeek-V3 shape (N=2112, K=7168) but none for the GLM-5.2 shape (N=2624, K=6144), so this shape runs the default tile (1 warp, 8 splits up to M 8). That tile is slow here with `prequant=True`.
 - The "our tuned tile" column is from a sweep that we did by hand, not from the AITER tuner. We timed the whole pair for BLOCK_SIZE_M/N, NUM_KSPLIT and num_warps, 84 candidates for each M. The fastest tiles are BLOCK_SIZE_N 64, NUM_KSPLIT 24, 2 warps up to M 16, and 128 / 24 / 4 warps at M 32. They are in the benchmark script only.
 - The outputs of the pair and of this op agree within 7e-3 relative.
 
@@ -35,7 +35,7 @@ So this op is 1.4x to 1.6x faster than the pair at its best tile, at the six dec
 
 Two questions:
 - Is a separate op acceptable to you with this comparison in the PR?
-- Do you want the tuned tile of the existing pair as a separate PR? It makes that path 8x to 46x faster at this shape. I would check `prequant=False` at the same tile first, because the two modes share one config.
+- Do you want a tuned file for the GLM-5.2 shape of the existing pair (`GEMM-A16W8_BLOCKSCALE_PRESHUFFLED-N=2624-K=6144.json`) as a separate PR? It makes that path 8x to 46x faster at this shape. I would produce it with the AITER tuner and check `prequant=False` at the same tile, because the two modes share one file.
 
 **2. The new GEMM has no tuner entry.**
 

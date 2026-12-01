@@ -197,8 +197,9 @@ replay, rotating inputs, MI355X, GLM-5.2 shape (N 2624, K 6144),
 | 16 | 6.95 | 80.94 | 10.67 | 1.53x |
 | 32 | 8.13 | 605.77 | 13.12 | 1.61x |
 
-- The installed config of the GEMM for this shape is slow with `prequant=True` (1 warp, 4 or 8
-  splits). The "fastest tile" column is from our own sweep, not from the AITER tuner: we timed the
+- "Installed config" is the GEMM's `DEFAULT.json` on main. Main has a tuned file for N=2112, K=7168
+  (DeepSeek-V3) but none for N=2624, K=6144 (GLM-5.2), and the default tile (1 warp, 4 or 8 splits) is
+  slow at this shape with `prequant=True`. The "fastest tile" column is from our own sweep, not from the AITER tuner: we timed the
   whole pair for BLOCK_SIZE_M/N, NUM_KSPLIT and num_warps (84 candidates for each M). The result is
   BLOCK_SIZE_N 64, NUM_KSPLIT 24, 2 warps up to M 16, and 128 / 24 / 4 warps at M 32. These tiles
   are in the benchmark script only. They are not installed in `configs/`.
