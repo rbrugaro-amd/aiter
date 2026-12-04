@@ -2028,12 +2028,25 @@ class Runner:
                     shared.topk_ids[:tokens],
                 )
             else:
+                # The routed rows must not depend on whether the kernel also ran the
+                # shared expert (rank-local; only the combine's arrival order varies).
+                plain = op.forward(
+                    shared.x[:tokens],
+                    shared.route_weights[:tokens],
+                    shared.topk_ids[:tokens],
+                ).clone()
                 # The shared rows land in an operator buffer that every replay rewrites.
-                _, sh_out = op.forward(
+                with_shared, sh_out = op.forward(
                     shared.x[:tokens],
                     shared.route_weights[:tokens],
                     shared.topk_ids[:tokens],
                     shared_in=sh_in,
+                )
+                torch.cuda.synchronize(device)
+                res["checks"].append(
+                    self.rel_l2(
+                        "routed_with_vs_without_shared", plain, with_shared, 1e-3
+                    )
                 )
                 call = lambda: op.forward(
                     shared.x[:tokens],
@@ -2070,11 +2083,17 @@ class Runner:
                 )
             eager = eager_output.clone()
             torch.cuda.synchronize(device)
+            # The shared expert's checks need no reference path: they run with --no-check too.
+            check_shared("shared_eager_vs_torch")
             if do_check:
                 checks.append(self.rel_l2("eager_vs_mori", expected, eager, thr))
-                check_shared("shared_eager_vs_torch")
             graph, out = capture_graph(torch, dist, call, device)
             self.log("[FUSED_CHECK] graph captured")
+            if sh_in is not None and not do_check:
+                for replay in range(2):
+                    sh_out.fill_(0)
+                    graph.replay()
+                    check_shared(f"shared_replay{replay}")
 
             def replay_vs(label, ref, threshold):
                 if sh_out is not None:
