@@ -69,8 +69,9 @@ __all__ = [
     "run_shared_units",
 ]
 
-# Rows of an m-tile (default; 32 or 64). 64 halves the weight reads of a ~150-row decode step against 32.
-SHARED_BLOCK_M = 64
+# Rows of an m-tile (default). A unit streams its weight slice through one CU, so fewer, taller m-tiles cost
+# less: on Kimi-K3 EP16 decode (150 rows) 128 adds 19-24 us to the kernel, 64 adds 37-43 us (MI355X, 2 nodes).
+SHARED_BLOCK_M = 128
 # Ring stages: weights pf 128-K steps ahead (default), nbuf = pf + 2 LDS stages. A unit streams its weight slice
 # through one CU, so the bytes it keeps in flight (pf steps) bound its bandwidth.
 SHARED_PREFETCH = 2

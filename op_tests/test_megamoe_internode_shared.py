@@ -275,7 +275,7 @@ def main():
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--rows", type=int, nargs="*", default=ROWS)
-    p.add_argument("--block-m", type=int, nargs="*", default=[32, 64])
+    p.add_argument("--block-m", type=int, nargs="*", default=[32, 64, 128])
     p.add_argument(
         "--bench", action="store_true", help="also time each tile standalone"
     )
