@@ -14,6 +14,10 @@ into that group's ready word, which each GEMM2 unit polls before loading its
 A tile.  So GEMM2 starts on finished groups while other CTAs are still in
 GMM1 (all CTAs are resident, and a CTA only leaves GMM1 once every job has
 been claimed, so every awaited group is in progress).
+
+With a shared expert (Stage1 compiled with ``shared``), the CTAs that reach
+GMM1 first compute it (shared_expert.py) into its own output; the ``sh_*``
+arguments are its tensors and row count (unused without it).
 """
 
 import flydsl.compiler as flyc
@@ -53,6 +57,7 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
             "the single kernel needs Stage1 compiled with group_ready=True"
         )
     xcd_inv_off = int(stage1_launch.xcd_inv_off)
+    shared = getattr(stage1_launch, "shared", None) is not None
     buffer_regions = stage1_launch.buffer_regions
     region_indices = {(stage, name): index for stage, name, index in buffer_regions}
     remote_first = pipeline.remote_first
@@ -87,11 +92,16 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
             i64_generation: fx.Int64, arg_a_tile_map: fx.Int64, i32_local_rank: fx.Int32,
             arg_output_bf16: fx.Int64, arg_scratch: fx.Int64, local_tokens: fx.Int32,
             arg_expert_count: fx.Int64, arg_sd_send: fx.Int64, arg_sd_tb: fx.Int64,
-            arg_sd_plan: fx.Int64, arg_sd_cdone: fx.Int64, arg_tr_mcnt: fx.Int64, arg_tr_sdprog: fx.Int64):
+            arg_sd_plan: fx.Int64, arg_sd_cdone: fx.Int64, arg_tr_mcnt: fx.Int64, arg_tr_sdprog: fx.Int64,
+            sh_x: fx.Int64, sh_xs: fx.Int64, sh_gu: fx.Int64, sh_gus: fx.Int64, sh_dn: fx.Int64,
+            sh_dns: fx.Int64, sh_out: fx.Int64, sh_ws: fx.Int64, sh_rows: fx.Int32):
     # fmt: on
         lds = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
+        sh_args = None
+        if const_expr(shared):
+            sh_args = (sh_x, sh_xs, sh_gu, sh_gus, sh_dn, sh_dns, sh_out, sh_ws, sh_rows)
         s1_body(dev_comm, arena_win, arena_ptr, x_q, input_scale, route_weights,
-                topk_ids, w1q, w1scale, ntokens, lds_raw=lds)
+                topk_ids, w1q, w1scale, ntokens, lds_raw=lds, sh_args=sh_args)
         # Stage1 left (generation, EOS passed) in LDS words 0/1. Reloading the
         # global epoch/EOS words here queued behind other traffic.
         gpu.barrier()
@@ -149,6 +159,8 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
                arg_expert_count: fx.Int64, arg_sd_send: fx.Int64, arg_sd_tb: fx.Int64,
                arg_sd_plan: fx.Int64, arg_sd_cdone: fx.Int64, arg_tr_mcnt: fx.Int64,
                arg_tr_sdprog: fx.Int64,
+               sh_x: fx.Int64, sh_xs: fx.Int64, sh_gu: fx.Int64, sh_gus: fx.Int64, sh_dn: fx.Int64,
+               sh_dns: fx.Int64, sh_out: fx.Int64, sh_ws: fx.Int64, sh_rows: fx.Int32,
                stream: fx.Stream):
     # fmt: on
         one(dev_comm, arena_win, arena_ptr, x_q, input_scale, route_weights, topk_ids,
@@ -157,6 +169,7 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
             i32_max_m_blocks, i32_inter, i32_hidden, arg_arrival_count, i64_generation,
             arg_a_tile_map, i32_local_rank, arg_output_bf16, arg_scratch, local_tokens,
             arg_expert_count, arg_sd_send, arg_sd_tb, arg_sd_plan, arg_sd_cdone, arg_tr_mcnt, arg_tr_sdprog,
+            sh_x, sh_xs, sh_gu, sh_gus, sh_dn, sh_dns, sh_out, sh_ws, sh_rows,
             value_attrs={"rocdl.waves_per_eu": threads // 256,
                          "rocdl.flat_work_group_size": f"{threads},{threads}"},
             ).launch(grid=(grid, 1, 1), block=(threads, 1, 1), stream=stream)

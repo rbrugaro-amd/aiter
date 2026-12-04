@@ -41,6 +41,11 @@ the small-op baseline (quant + MORI dispatch + tuned fused_moe + MORI combine).
   --network dsv4 --tpr-list 512 --paths smallop --timing total
   --network kimi_k3 --tpr-list 128,512 --fixtures permuted --timing none
   --network dsv41_flash --tpr-list 128 --fixtures hot-rank0,zipf-1.0,zipf-1.2
+  --network kimi_k3 --tpr-list 256 --fixtures eplb --shared-in
+
+--shared-in also computes the network's shared expert in the fused kernel
+(per-token FP8, ``shared_dims``) and checks its rows against PyTorch on every
+eager / replay check; the timings then include it.
 
 Every fixture reports received routes per rank and max/mean load. Zipf draws
 distinct experts per token; hot-rank0 biases rank0's experts by 6.0. The
@@ -92,6 +97,8 @@ NETWORKS = {
         "swiglu_limit": 0.0,
         "smallop_quant": "a4w4",
         "fmoe_csv": "aiter/configs/model_configs/kimik3_a4w4_tuned_fmoe.csv",
+        # The shared expert (2 x 3072 intermediate) reads the full 7168 hidden, not the 3584 latent.
+        "shared_dims": (7168, 6144),
     },
     "dsv4": {
         "model_dim": 7168,
@@ -184,6 +191,29 @@ def parse_args(argv=None):
         help="skip the eager reference and the replay checks",
     )
     p.add_argument("--rel-l2-threshold", type=float, default=5e-2)
+    p.add_argument(
+        "--shared-in",
+        action="store_true",
+        help="fused path: also compute the network's shared expert in the kernel (shared_dims)",
+    )
+    p.add_argument("--shared-block-m", type=int, default=128, choices=(32, 64, 128))
+    p.add_argument(
+        "--input-rows",
+        type=int,
+        help="live rows per rank below the capacity (TPR), as a decode step",
+    )
+    p.add_argument(
+        "--shared-ctas",
+        type=int,
+        default=0,
+        help="CTAs that run the shared expert (the last entry tickets; 0: every CTA reaching GEMM1)",
+    )
+    p.add_argument(
+        "--shared-rel-l2-threshold",
+        type=float,
+        default=6e-2,
+        help="shared rows vs the dense per-token FP8 chain (the kernel quantizes its activation per 32 columns)",
+    )
     p.add_argument("--warmup", type=int, default=10)
     p.add_argument("--iters", type=int, default=40)
     p.add_argument(
@@ -284,6 +314,8 @@ def parse_args(argv=None):
         p.error("a torchrun worker runs one network")
     args.network = args.networks[0]
     args.paths = split_choices(p, "--paths", args.paths, ("fused", "smallop"))
+    if args.shared_in and any("shared_dims" not in NETWORKS[n] for n in args.networks):
+        p.error("--shared-in needs networks with shared_dims (kimi_k3)")
     args.timing = split_choices(
         p, "--timing", args.timing, ("total", "breakdown", "none")
     )
@@ -1754,6 +1786,11 @@ class Runner:
             seed=args.seed,
             prepared_weights=self.weights,
         )
+        if args.input_rows and shared.input_rows is None:
+            # Fewer live rows than the capacity on every rank (a decode step).
+            import dataclasses
+
+            shared = dataclasses.replace(shared, input_rows=min(args.input_rows, tpr))
         self.check_routes(shape, shared, fixture, cap)
         rec = {"tpr": tpr, "fixture": fixture}
         valid_ids = shared.topk_ids[shared.topk_ids >= 0].long()
@@ -1874,6 +1911,15 @@ class Runner:
                 comm_quant=args.comm_quant,
                 communicator=self.comm,
                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
+                **(
+                    {
+                        "shared_expert_dims": self.net["shared_dims"],
+                        "shared_block_m": args.shared_block_m,
+                        "shared_ctas": args.shared_ctas,
+                    }
+                    if args.shared_in
+                    else {}
+                ),
             )
         reuse_op = getattr(self, "reuse_route_operator", False)
         if reuse_op:
@@ -1914,12 +1960,51 @@ class Runner:
         coalesce = fixture == "permuted"
         graph = None
         do_check = args.check
+        sh_in, sh_ref = (
+            self.shared_expert_case(tokens) if args.shared_in else (None, None)
+        )
+        sh_out = None
         try:
-            call = lambda: op.forward(
-                shared.x[:tokens],
-                shared.route_weights[:tokens],
-                shared.topk_ids[:tokens],
-            )
+            if sh_in is None:
+                call = lambda: op.forward(
+                    shared.x[:tokens],
+                    shared.route_weights[:tokens],
+                    shared.topk_ids[:tokens],
+                )
+            else:
+                # The routed rows must not depend on whether the kernel also ran the
+                # shared expert (rank-local; only the combine's arrival order varies).
+                plain = op.forward(
+                    shared.x[:tokens],
+                    shared.route_weights[:tokens],
+                    shared.topk_ids[:tokens],
+                ).clone()
+                # The shared rows land in an operator buffer that every replay rewrites.
+                with_shared, sh_out = op.forward(
+                    shared.x[:tokens],
+                    shared.route_weights[:tokens],
+                    shared.topk_ids[:tokens],
+                    shared_in=sh_in,
+                )
+                torch.cuda.synchronize(device)
+                res["checks"].append(
+                    self.rel_l2(
+                        "routed_with_vs_without_shared", plain, with_shared, 1e-2
+                    )
+                )
+                call = lambda: op.forward(
+                    shared.x[:tokens],
+                    shared.route_weights[:tokens],
+                    shared.topk_ids[:tokens],
+                    shared_in=sh_in,
+                )[0]
+
+            def check_shared(label):
+                if sh_in is not None:
+                    torch.cuda.synchronize(device)
+                    checks.append(
+                        self.rel_l2(label, sh_ref, sh_out, args.shared_rel_l2_threshold)
+                    )
 
             def ref_forward():
                 out = reference.forward(coalesce_duplicates=coalesce)[:tokens].clone()
@@ -1942,15 +2027,25 @@ class Runner:
                 )
             eager = eager_output.clone()
             torch.cuda.synchronize(device)
+            # The shared expert's checks need no reference path: they run with --no-check too.
+            check_shared("shared_eager_vs_torch")
             if do_check:
                 checks.append(self.rel_l2("eager_vs_mori", expected, eager, thr))
             graph, out = capture_graph(torch, dist, call, device)
             self.log("[FUSED_CHECK] graph captured")
+            if sh_in is not None and not do_check:
+                for replay in range(2):
+                    sh_out.fill_(0)
+                    graph.replay()
+                    check_shared(f"shared_replay{replay}")
 
             def replay_vs(label, ref, threshold):
+                if sh_out is not None:
+                    sh_out.fill_(0)
                 graph.replay()
                 torch.cuda.synchronize(device)
                 checks.append(self.rel_l2(label, ref, out[:tokens], threshold))
+                check_shared(f"shared_{label}")
 
             if do_check:
                 # Single replays alternate the generation parity, so a stage that
@@ -2004,6 +2099,41 @@ class Runner:
             if not reuse_op:
                 op.close()
         return res
+
+    def shared_expert_case(self, tokens):
+        """This rank's shared expert for ``tokens`` rows (SharedExpertInput) and its PyTorch rows: the
+        dense per-token FP8 chain of op_tests/test_megamoe_internode_shared.py."""
+        from aiter.ops.flydsl.kernels.mega_moe_internode import SharedExpertInput
+        from op_tests.test_megamoe_internode_shared import (
+            per_token_fp8,
+            reference_chain,
+            shared_weights,
+        )
+
+        torch = self.torch
+        model_dim, inter_dim = self.net["shared_dims"]
+        gu, gus, dn, dns, gu_sh, dn_sh = shared_weights(
+            model_dim, inter_dim, self.device
+        )
+        gen = torch.Generator(device=self.device).manual_seed(
+            self.args.seed + 7 * self.rank
+        )
+        x = torch.randn((tokens, model_dim), device=self.device, generator=gen)
+        x_q, x_scale = per_token_fp8(x.to(torch.bfloat16))
+        # The kernel runs the shared expert with the routed activation and betas.
+        ref = reference_chain(
+            x_q,
+            x_scale,
+            gu,
+            gus,
+            dn,
+            dns,
+            inter_dim,
+            act=self.net["activation"],
+            beta=self.args.situ_beta,
+            linear_beta=self.args.situ_linear_beta,
+        )
+        return SharedExpertInput(x_q, x_scale, gu_sh, gus, dn_sh, dns), ref
 
     def check_variable_rows(self, op, shared, res):
         """Compare unequal rank-local lengths to explicitly padded input."""

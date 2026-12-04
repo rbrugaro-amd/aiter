@@ -5,6 +5,7 @@ import importlib
 
 _LAZY = {
     "MegaMoEInternode": "mega_moe_internode",
+    "SharedExpertInput": "shared_expert",
 }
 
 __all__ = list(_LAZY)

@@ -66,6 +66,7 @@ from .mega_moe_internode_config import (
     select_stage2_waves,
 )
 from .quant import get_rail_record_quant
+from .shared_expert import SHARED_BLOCK_M, SharedExpertInput, SharedLayout
 from .single_kernel import compile_single_kernel
 from .stage1 import WORKER_BLOCKS, compile_stage1
 from .stage2 import (
@@ -77,7 +78,7 @@ from .stage2 import (
     stage2_scratch_layout,
 )
 
-__all__ = ["MegaMoEInternode", "build_window_layout"]
+__all__ = ["MegaMoEInternode", "SharedExpertInput", "build_window_layout"]
 
 logger = logging.getLogger(__name__)
 
@@ -279,7 +280,18 @@ class MegaMoEInternode:
       memory; a forward that exceeds it fails with an asynchronous assertion.
       Above ``max_tok_per_rank`` 1024 the rail regions are packed into MRs of
       at most 1 GiB; a capacity whose single region exceeds that is rejected.
-    * ``gpus_per_node``: must be 8.
+    * ``gpus_per_node``: must be 8;
+    * ``shared_expert_dims``: ``(model_dim, inter_dim)`` of a shared expert
+      the kernel computes too (default None: none). It is the dense MLP of
+      every row of this rank, with per-token FP8 activations and per-channel
+      FP8 weights (``SharedExpertInput``), and the routed ``act`` /
+      ``situ_beta`` / ``situ_linear_beta`` / ``swiglu_limit``. Its hidden
+      size may differ from ``model_dim`` (a latent MoE). The CTAs that would
+      wait for their first GEMM1 job run it; ``forward(shared_in=)`` passes
+      its tensors and returns its BF16 rows next to the routed ones;
+    * ``shared_block_m``: the shared expert's m-tile rows (32, 64 or 128);
+    * ``shared_ctas``: how many CTAs run the shared expert (the last entry
+      tickets; 0, the default: every CTA that reaches GEMM1).
 
     ``topk_ids`` entries must lie in ``[-1, experts)``; ``-1`` marks an
     unused slot.  Other values are not checked and their routes are dropped.
@@ -309,7 +321,8 @@ class MegaMoEInternode:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        gpus_per_node: int = GPUS_PER_NODE):
+        gpus_per_node: int = GPUS_PER_NODE, shared_expert_dims: tuple[int, int] | None = None,
+        shared_block_m: int = SHARED_BLOCK_M, shared_ctas: int = 0):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -367,6 +380,12 @@ class MegaMoEInternode:
             raise RuntimeError(f"persistent kernels need {WORKER_BLOCKS} CUs, got {device_cus}")
 
         self._check_weight_bytes(w1, w1_scale, w2, w2_scale)
+        # Validated before any communicator or window exists (SharedLayout raises on a bad shape).
+        self._shared = (
+            None if shared_expert_dims is None else SharedLayout(
+                model_dim=int(shared_expert_dims[0]), inter_dim=int(shared_expert_dims[1]),
+                bm=int(shared_block_m), max_rows=self.mtpr, ctas=int(shared_ctas))
+        )
         self._w1 = _as_bytes(w1)
         self._w1_scale = _as_bytes(w1_scale)
         self._w2 = _as_bytes(w2)
@@ -439,6 +458,13 @@ class MegaMoEInternode:
             )
             self._output = torch.empty(
                 (self.mtpr, self.model_dim), dtype=torch.bfloat16, device=self.device)
+            if self._shared is not None:
+                # Rank-local: the claim heads, m-tile counts and epochs start at zero; the
+                # activation tiles are rewritten before every read.
+                self._shared_workspace = torch.zeros(
+                    self._shared.workspace_bytes, dtype=torch.uint8, device=self.device)
+                self._shared_output = torch.empty(
+                    (self.mtpr, self._shared.model_dim), dtype=torch.bfloat16, device=self.device)
             self._init_input_records()
             # One kernel for Stage1 + fused Stage2 when both run 8-wave CTAs;
             # Stage1 then publishes per-group GMM1 completion for GEMM2.
@@ -454,6 +480,7 @@ class MegaMoEInternode:
                 situ_linear_beta=self.situ_linear_beta,
                 group_ready=True,
                 buffer_regions=self._buffer_regions,
+                shared=self._shared,
                 **self._transport_compile,
             )
             self.stage1_kernel_name = self._stage1.kernel_name
@@ -1012,18 +1039,26 @@ class MegaMoEInternode:
             )
         return per_1x32_mx_quant(x_bf16, quant_mode=self._activation_dtype)
 
-    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None):
+    def forward(self, x_bf16, wts, topk_ids, *, stream=None, slice_output=True, mask_invalid_slots=None,
+                shared_in: SharedExpertInput | None = None):
         """Return this rank's BF16 output for ``[T, H]``, with ``0 <= T <= mtpr``.
 
         Every rank still participates at the compiled communication capacity.
         ``slice_output=False`` exposes the full capacity, including zero pad rows.
         ``mask_invalid_slots`` (MegaMoEV2 compatibility): ``None``/``True``;
         -1 top-k slots are always skipped.
+
+        ``shared_in`` (an instance built with ``shared_expert_dims``): the
+        shared expert of this call, computed in the same kernel. The return
+        value is then ``(routed, shared)``; ``shared`` holds the BF16 rows of
+        ``shared_in`` (``[shared_in.rows, shared model_dim]``, a view of an
+        operator-owned buffer like ``routed``). The caller adds the two.
         """
         if x_bf16.dtype != torch.bfloat16 or not x_bf16.is_contiguous():
             raise ValueError("x_bf16 must be contiguous bfloat16")
         tokens = self._input_rows(x_bf16, self.model_dim)
         self._check_routing(x_bf16, wts, topk_ids, stream, mask_invalid_slots)
+        self._check_shared(shared_in)
         launch_stream = self._fx_stream(stream)
         # One launch quantizes x and packs it with ids/weights into the records.
         args = (
@@ -1036,11 +1071,11 @@ class MegaMoEInternode:
             self._compile_launcher(name, args)
         else:
             compiled(*args)
-        out = self._run(wts, topk_ids, launch_stream, slice_output)
-        return out[:tokens] if slice_output and tokens != self.mtpr else out
+        out = self._run(wts, topk_ids, launch_stream, slice_output, shared_in)
+        return self._outputs(out, tokens, slice_output, shared_in)
 
     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True,
-                         mask_invalid_slots=None):
+                         mask_invalid_slots=None, shared_in: SharedExpertInput | None = None):
         """Same as :meth:`forward` for input already quantized by :meth:`quantize`."""
         payload_dtype = (torch.float8_e4m3fn,) if self.quant == "a8w4" else _FP4_DTYPES
         payload_cols = self.layout.stage1.wire.payload_bytes
@@ -1053,6 +1088,7 @@ class MegaMoEInternode:
         if scales.device != self.device:
             raise ValueError(f"scales is on {scales.device}, expected {self.device}")
         self._check_routing(x_q, wts, topk_ids, stream, mask_invalid_slots)
+        self._check_shared(shared_in)
         if stream is not None and not isinstance(stream, torch.cuda.Stream):
             raise ValueError("forward_prequant needs stream=None or a torch.cuda.Stream")
         # The copies into the records must be ordered before stage1 on the same stream.
@@ -1067,11 +1103,24 @@ class MegaMoEInternode:
                 self._rec_scale[tokens:].fill_(127)
                 self._rec_ids[tokens:].fill_(-1)
                 self._rec_weights[tokens:].zero_()
-        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output)
-        return out[:tokens] if slice_output and tokens != self.mtpr else out
+        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output, shared_in)
+        return self._outputs(out, tokens, slice_output, shared_in)
 
     forward_bf16 = forward
     __call__ = forward
+
+    def _check_shared(self, shared_in) -> None:
+        if shared_in is None:
+            return
+        if self._shared is None:
+            raise ValueError("shared_in needs an operator built with shared_expert_dims")
+        shared_in.check(self._shared, self.device)
+
+    def _outputs(self, out, tokens, slice_output, shared_in):
+        out = out[:tokens] if slice_output and tokens != self.mtpr else out
+        if shared_in is None:
+            return out
+        return out, self._shared_output[: shared_in.rows]
 
     def _input_rows(self, x, cols) -> int:
         if len(x.shape) != 2 or int(x.shape[1]) != cols:
@@ -1118,19 +1167,24 @@ class MegaMoEInternode:
             stream = torch.cuda.ExternalStream(0 if stream is None else stream, device=self.device)
         return stream
 
-    def _record_weight_usage(self, stream: torch.cuda.Stream) -> None:
-        """Keep raw-pointer weights valid for eager launches and captured graphs."""
+    def _record_weight_usage(self, stream: torch.cuda.Stream, shared_in=None) -> None:
+        """Keep raw-pointer weights valid for eager launches and captured graphs
+        (``shared_in``: its weights too; its rows only eagerly, a captured
+        graph's live in the graph's pool)."""
         weights = (self._w1, self._w1_scale, self._w2, self._w2_scale)
+        rows = ()
+        if shared_in is not None:
+            rows, weights = shared_in.tensors()[:2], weights + shared_in.tensors()[2:]
         with torch.cuda.stream(stream):
             if torch.cuda.is_current_stream_capturing():
                 self._graph_weights.update((w.data_ptr(), w) for w in weights)
             else:
-                for weight in weights:
+                for weight in weights + rows:
                     weight.record_stream(stream)
 
-    def _run(self, wts, topk_ids, stream, slice_output):
+    def _run(self, wts, topk_ids, stream, slice_output, shared_in=None):
         torch_stream = self._torch_stream(stream)
-        self._record_weight_usage(torch_stream)
+        self._record_weight_usage(torch_stream, shared_in)
         runtime = self._runtime
         window = runtime.window
         arena_handle = window.handle if window is not None else 0
@@ -1154,9 +1208,17 @@ class MegaMoEInternode:
         extra_args = (
             *(p.get(k, 0) for k in ("arg_expert_count", "arg_sd_send", "arg_sd_tb",
                                   "arg_sd_plan", "arg_sd_cdone", "arg_tr_mcnt", "arg_tr_sdprog")),
-            stream,
         )
-        launches = (("single", (*s1_args, *gemm2_args, *output_args, *extra_args)),)
+        # The shared expert's tensors, output, workspace and rows. Without shared_in an instance
+        # built with it still claims from its workspace (zero units).
+        if shared_in is not None:
+            shared_args = (*(t.data_ptr() for t in shared_in.tensors()), self._shared_output.data_ptr(),
+                           self._shared_workspace.data_ptr(), shared_in.rows)
+        elif self._shared is not None:
+            shared_args = (0,) * 7 + (self._shared_workspace.data_ptr(), 0)
+        else:
+            shared_args = (0,) * 9
+        launches = (("single", (*s1_args, *gemm2_args, *output_args, *extra_args, *shared_args, stream)),)
         for name, args in launches:
             compiled = self._compiled.get(name)
             if compiled is None or env.compile.compile_only:

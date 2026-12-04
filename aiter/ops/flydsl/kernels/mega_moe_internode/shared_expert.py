@@ -1,0 +1,824 @@
+# SPDX-License-Identifier: MIT
+# Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
+"""Shared expert inside MegaMoEInternode (``shared_in``).
+
+A shared expert reads all rows of this rank. It needs no dispatch and no combine. The persistent kernel
+computes it on the CTAs that wait for their first GEMM1 job while Stage1 dispatches, and writes it to a
+BF16 output of its own. Its hidden size can be different from the routed experts' (Kimi-K3: shared
+7168 -> 6144 -> 7168, routed experts on a 3584 latent).
+
+The inputs are the tensors of a dense per-token FP8 MLP (``gemm_a8w8_bpreshuffle``): E4M3 rows with one
+FP32 scale per row, and E4M3 weights in the (16, 16) preshuffle with one FP32 scale per output channel.
+
+  GEMM1  x x ``[gate | up]`` -> scale, round to BF16 -> SiTUv2 or SiLU gate -> group-32 MXFP8
+  GEMM2  activation x down -> channel scale -> BF16 rows
+
+The dense ``*_and_mul_quant`` kernels quantize the activation with one scale per row. A GEMM1 unit has
+only 128 columns of the row, so it uses one E8M0 scale per 32 columns.
+
+The GEMMs use the MegaMoEV2 ring core (``mega_moe/gemm_ring.py``) and the activation layout of
+``mega_moe/v41_shared_expert.py``, with 8-wave CTAs. A unit is ``bm`` rows x 128 columns. The GEMM2 units of
+an m-tile wait for its GEMM1 units (see ``run_shared_units``).
+"""
+
+import flydsl.compiler as flyc
+import flydsl.expr as fx
+import torch
+from flydsl.expr import gpu, range_constexpr, rocdl
+from flydsl.expr.typing import T
+from flydsl.expr.typing import Vector as Vec
+
+from .. import communication_ops_utils as comm_ops
+from ..kernels_common import ceildiv
+from ..mega_moe.gemm_ring import (
+    _SLOT,
+    _STEP_K,
+    _dma,
+    _dma_view,
+    _lane_ids,
+    _lds_i32,
+    _Ring,
+    _rounds,
+    load_all,
+)
+from ..mega_moe.v41_shared_expert import (
+    _OOB_UNIT8,
+    _f8_atom,
+    _group_code,
+    _mfma8,
+    _quant_words,
+    _scale_byte,
+    _w_loader,
+)
+from ..tensor_shim import buf_base_i64, buf_copy_load, buf_copy_store, ptr_buf_tensor
+from .gemm import _gate_up_batch
+
+__all__ = [
+    "SHARED_BLOCK_M",
+    "SharedExpertInput",
+    "SharedLayout",
+    "compile_shared_test",
+    "make_shared_gemm1",
+    "make_shared_gemm2",
+    "run_shared_units",
+]
+
+# Default m-tile rows. A unit reads its weight slice through one CU, so tall m-tiles read the weights fewer
+# times: at 150 rows (Kimi-K3 EP16 decode, MI355X) 128 adds 19-24 us to the kernel and 64 adds 37-43 us.
+SHARED_BLOCK_M = 128
+SHARED_BLOCK_MS = (32, 64, 128)
+# Waves of a CTA (the Stage1 CTA width).
+_NW = 8
+# Ring stages: weights _PF 128-K steps ahead, _NB activation stages in LDS.
+_PF, _NB = 2, 4
+# E8M0 1.0: the MFMA block scale. The FP32 row and channel scales are applied to the accumulators.
+_E8M0_ONE = 127
+# Cache policy (sc0 | sc1) of the activation stores: a GEMM2 unit can run on another XCD.
+_SC0_SC1 = 17
+
+
+class SharedLayout:
+    """Static geometry of the shared expert of one operator (compile time, hashable).
+
+    ``model_dim`` / ``inter_dim``: hidden and intermediate size. ``bm``: m-tile rows. ``max_rows``: the
+    maximum rows of a call. ``ctas``: the number of CTAs that claim units (the last entry tickets; 0: all
+    CTAs that get to GEMM1). The rank-local workspace has the two claim heads (one per generation
+    parity), one GEMM1 count and one ready epoch per m-tile (int32), then the MXFP8 activation and its
+    scales.
+    """
+
+    HEAD = 0
+
+    def __init__(self, *, model_dim, inter_dim, bm=SHARED_BLOCK_M, max_rows, ctas=0):
+        self.model_dim, self.inter_dim = int(model_dim), int(inter_dim)
+        self.bm, self.max_rows, self.ctas = int(bm), int(max_rows), int(ctas)
+        self.nw = _NW
+        self.g1_cols = self.g2_cols = 16 * _NW
+        if self.bm not in SHARED_BLOCK_MS:
+            raise ValueError(
+                f"shared expert block_m must be in {SHARED_BLOCK_MS}, got {self.bm}"
+            )
+        if self.ctas < 0:
+            raise ValueError("shared expert ctas must be >= 0")
+        if self.model_dim % 512:
+            raise ValueError(
+                f"shared model_dim {self.model_dim} must be a multiple of 512"
+            )
+        if self.inter_dim % 512:
+            raise ValueError(
+                f"shared inter_dim {self.inter_dim} must be a multiple of 512"
+            )
+        if self.max_rows < 1:
+            raise ValueError("shared expert max_rows must be positive")
+        self.m_tiles = ceildiv(self.max_rows, self.bm)
+        self.n1 = self.inter_dim // self.g1_cols
+        self.n2 = self.model_dim // self.g2_cols
+        self.cnt_off = 16
+        self.ready_off = self.cnt_off + self.m_tiles
+        self.act_off = ceildiv((self.ready_off + self.m_tiles) * 4, 256) * 256
+        self.act_tile_bytes = self.bm * self.inter_dim
+        self.act_scale_off = self.act_off + self.m_tiles * self.act_tile_bytes
+        self.act_scale_tile_bytes = self.bm * self.inter_dim // 32
+        self.workspace_bytes = (
+            self.act_scale_off + self.m_tiles * self.act_scale_tile_bytes
+        )
+
+    def key(self):
+        return (self.model_dim, self.inter_dim, self.bm, self.max_rows, self.ctas)
+
+    # Part of compile_stage1's cache key.
+    def __eq__(self, other):
+        return isinstance(other, SharedLayout) and self.key() == other.key()
+
+    def __hash__(self):
+        return hash(self.key())
+
+    def __repr__(self):
+        return (
+            f"SharedLayout(model_dim={self.model_dim}, inter_dim={self.inter_dim}, bm={self.bm}, "
+            f"max_rows={self.max_rows}, ctas={self.ctas})"
+        )
+
+    @property
+    def name(self):
+        return f"sh{self.model_dim}i{self.inter_dim}m{self.bm}" + (
+            f"c{self.ctas}" if self.ctas else ""
+        )
+
+    def lds_bytes(self):
+        """LDS bytes that the tiles use from the start of the pool."""
+        stage = self.bm // 16 * 2 * _SLOT
+        staging = self.bm * self.g1_cols * 4
+        g2_scales = _rounds(self.bm * self.inter_dim // 32, _NW) * _NW * _SLOT
+        return max(_NB * stage, staging, _NB * stage + g2_scales)
+
+
+# --- The tiles. ---
+
+
+def _f32x4(words):
+    return Vec(words).bitcast(fx.Float32)
+
+
+def _splat4(value):
+    return Vec.from_elements([value, value, value, value], fx.Float32)
+
+
+def make_shared_gemm1(
+    *,
+    layout,
+    act="situv2",
+    situ_beta=1.0,
+    situ_linear_beta=1.0,
+    swiglu_limit=None,
+    w_cm=0,
+    out_cm=_SC0_SC1,
+):
+    """GEMM1 + gated activation + group-32 MXFP8 of one unit (``bm`` rows x ``16 nw`` activation columns).
+
+    Writes the m-tile's activation in the order ``make_shared_gemm2`` copies it: per 16-row block and
+    128-K step two 1 KiB slots (``q``), and one scale dword per row and step (``qs``) -- the layout of
+    ``v41_shared_expert.make_v41_shared_gemm1``.
+    """
+    model_dim, inter_dim, bm, nw = (
+        layout.model_dim,
+        layout.inter_dim,
+        layout.bm,
+        layout.nw,
+    )
+    act_cols = layout.g1_cols
+    kt = model_dim // _STEP_K
+    kt2 = inter_dim // _STEP_K
+    ring = _Ring(
+        kt=kt,
+        mr=bm // 16,
+        a_bytes=_STEP_K,
+        n_mma=2,
+        nw=nw,
+        pf=_PF,
+        nbuf=_NB,
+    )
+
+    def tile(*, lds_base, lds_i8, lds_f32, x, xs, w, ws, q, qs, m_tile, n_tile, rows):
+        """``x`` / ``xs``: the call's E4M3 rows and their FP32 scales (``rows`` of them); ``w`` / ``ws``: the
+        ``[gate | up]`` weight and its FP32 channel scales; ``q`` / ``qs``: the activation buffers.
+        """
+        atom = _f8_atom()
+        unit_zero = (m_tile < fx.Int32(0)).select(m_tile, fx.Int32(0))
+        lane, l16, q16, wave = _lane_ids(unit_zero)
+        row0 = m_tile * fx.Int32(bm)
+        x_bytes = rows * fx.Int32(model_dim)
+        x_view = _dma_view(x, x_bytes)
+        wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+        # The wave's 16 activation columns: gate block cb, its up block inter / 16 later.
+        cb = n_tile * fx.Int32(act_cols // 16) + wave
+        blocks = [
+            (cb + fx.Int32(gu * (inter_dim // 16))) * fx.Int32(model_dim)
+            + q16 * 16
+            + l16
+            for gu in range(2)
+        ]
+        load_w = _w_loader(
+            wbuf=wbuf,
+            swbuf=None,
+            blocks=blocks,
+            scale_rows=[],
+            k_dim=model_dim,
+            w_cm=w_cm,
+            k0=0,
+        )
+        w_ring = [load_all(load_w(k)) for k in range(ring.pf)]
+
+        # The epilogue's scales, loaded ahead of the K loop: the lane's four gate / up channels and the
+        # row scale of each of its row blocks (rows past ``rows`` read 0 and stay 0).
+        ws_buf = ptr_buf_tensor(ws, fx.Int32, unit_elems=4)
+        ch = cb * fx.Int32(16) + q16 * fx.Int32(4)
+        ws_gate = _f32x4(
+            buf_copy_load(ws_buf, ch >> fx.Int32(2), fx.Int32, unit_elems=4)
+        )
+        ws_up = _f32x4(
+            buf_copy_load(
+                ws_buf,
+                (ch + fx.Int32(inter_dim)) >> fx.Int32(2),
+                fx.Int32,
+                unit_elems=4,
+            )
+        )
+        xs_buf = ptr_buf_tensor(xs, fx.Int32, num_records_bytes=rows * fx.Int32(4))
+        x_scale = [
+            buf_copy_load(xs_buf, row0 + fx.Int32(mi * 16) + l16, fx.Int32).bitcast(
+                fx.Float32
+            )
+            for mi in range(ring.mr)
+        ]
+
+        a_src = []
+        for d in ring.slot_ids(wave, nw):
+            r = (d >> fx.Int32(1)) * 16 + l16
+            off = (row0 + r) * fx.Int32(model_dim) + (d & fx.Int32(1)) * 64 + q16 * 16
+            a_src.append((d, (row0 + r < rows).select(off, x_bytes)))
+
+        def issue(t):
+            if t >= ring.kt:
+                return
+            for d, src in a_src:
+                _dma(
+                    ring.atom,
+                    x_view,
+                    src,
+                    lds_i8,
+                    fx.Int32((t % ring.nbuf) * ring.pitch) + d * _SLOT,
+                    t * _STEP_K,
+                )
+            rocdl.asyncmark()
+
+        one = fx.Int32(_E8M0_ONE)
+
+        def mma(k, mi, c, acc, wk, a, sa):
+            wv, _sv = wk
+            return _mfma8(atom, acc, wv[c], a, one, one)
+
+        acc = ring.run(
+            issue=issue,
+            load_w=load_w,
+            read_a=lambda k, mi: ring.fragment(lds_base, lane, k, mi),
+            read_sa=lambda k: None,
+            mma=mma,
+            w_ring=w_ring,
+        )
+        # The ring's LDS becomes the activation staging tile: every wave is past its last read.
+        fx.gpu.barrier()
+
+        # Accumulator gu of row block mi: lane (l16, q16) holds gate (0) / up (1) channels ch .. ch + 4 of
+        # tile row 16 mi + l16. Scaled and rounded to BF16 as the dense GEMM's output, then activated.
+        for mi in range(ring.mr):
+            rs = _splat4(x_scale[mi])
+            gate = (Vec(acc[mi][0]) * rs * ws_gate).to(fx.BFloat16).to(fx.Float32)
+            up = (Vec(acc[mi][1]) * rs * ws_up).to(fx.BFloat16).to(fx.Float32)
+            vals = _gate_up_batch(
+                [gate[e] for e in range_constexpr(4)],
+                [up[e] for e in range_constexpr(4)],
+                act=act,
+                swiglu_limit=swiglu_limit,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+            )
+            row = fx.Int32(mi * 16) + l16
+            col = wave * fx.Int32(16) + q16 * 4
+            ptr = fx.add_offset(
+                lds_f32, fx.make_int_tuple(row * fx.Int32(act_cols) + col)
+            )
+            fx.ptr_store(Vec.from_elements(vals, fx.Float32), ptr)
+        fx.gpu.barrier()
+
+        # Row pass: a lane owns 8 consecutive activation columns of a row, a lane quad one 32-column group.
+        tx = fx.thread_idx.x + unit_zero
+        lanes_per_row = act_cols // 8
+        rows_per_pass = nw * 64 // lanes_per_row
+        col0 = (tx % fx.Int32(lanes_per_row)) * fx.Int32(8)
+        q_tile = ptr_buf_tensor(
+            buf_base_i64(q) + fx.Int64(m_tile) * fx.Int64(bm * inter_dim),
+            fx.Int32,
+            unit_elems=2,
+            num_records_bytes=bm * inter_dim,
+        )
+        qs_tile = ptr_buf_tensor(
+            buf_base_i64(qs) + fx.Int64(m_tile) * fx.Int64(bm * inter_dim // 32),
+            fx.Int8,
+            num_records_bytes=bm * inter_dim // 32,
+        )
+        # The GEMM2 128-K step, its 64-K half and 16-K lane block of the lane's columns.
+        gcol = n_tile * fx.Int32(act_cols) + col0
+        gk = gcol >> fx.Int32(7)
+        half = (gcol >> fx.Int32(6)) & fx.Int32(1)
+        kb = (gcol >> fx.Int32(4)) & fx.Int32(3)
+        for p in range_constexpr(bm // rows_per_pass):
+            r = fx.Int32(p * rows_per_pass) + tx // fx.Int32(lanes_per_row)
+            f32_iter = fx.add_offset(
+                lds_f32, fx.make_int_tuple(r * fx.Int32(act_cols) + col0)
+            )
+            frag = fx.make_view(f32_iter, fx.make_layout(8, 1)).load()
+            words = [
+                Vec.from_elements([frag[2 * i], frag[2 * i + 1]], fx.Float32)
+                .to(fx.BFloat16)
+                .bitcast(fx.Int32)[0]
+                for i in range_constexpr(4)
+            ]
+            code = _group_code(words)
+            quant = _quant_words(words, code)
+            rb = r >> fx.Int32(4)
+            rl = r & fx.Int32(15)
+            off = (
+                ((rb * fx.Int32(kt2) + gk) * 2 + half) * _SLOT
+                + (kb * 16 + rl) * 16
+                + (gcol & fx.Int32(15))
+            )
+            buf_copy_store(
+                q_tile,
+                off >> fx.Int32(3),
+                Vec.from_elements(quant, fx.Int32),
+                fx.Int32,
+                unit_elems=2,
+                cache_modifier=out_cm,
+            )
+            s_off = (
+                (rb * fx.Int32(kt2) + gk) * 64
+                + rl * 4
+                + ((gcol >> fx.Int32(5)) & fx.Int32(3))
+            )
+            writer = (tx & fx.Int32(3)) == fx.Int32(0)
+            buf_copy_store(
+                qs_tile,
+                writer.select(s_off, fx.Int32(bm * inter_dim // 32)),
+                fx.Int8(code),
+                fx.Int8,
+                cache_modifier=out_cm,
+            )
+        rocdl.s_waitcnt(lgkmcnt=0)
+        fx.gpu.barrier()
+
+    return tile
+
+
+def make_shared_gemm2(*, layout, w_cm=0):
+    """GEMM2 of one unit (``bm`` rows x 128 output columns) from the GEMM1 activation, traced by ``tile``.
+    Writes BF16 rows to ``out`` (row stride ``model_dim``)."""
+    model_dim, inter_dim, bm, nw = (
+        layout.model_dim,
+        layout.inter_dim,
+        layout.bm,
+        layout.nw,
+    )
+    g2_cols = layout.g2_cols
+    kt = inter_dim // _STEP_K
+    ring = _Ring(
+        kt=kt,
+        mr=bm // 16,
+        a_bytes=_STEP_K,
+        n_mma=1,
+        nw=nw,
+        pf=_PF,
+        nbuf=_NB,
+    )
+    sc_bytes = bm * inter_dim // 32
+    sc_rounds = _rounds(sc_bytes, nw)
+    sc_base = ring.nbuf * ring.pitch
+
+    def tile(*, lds_base, lds_i8, q, qs, w, ws, out, m_tile, n_tile, rows, out_cm=0):
+        atom = _f8_atom()
+        unit_zero = (m_tile < fx.Int32(0)).select(m_tile, fx.Int32(0))
+        lane, l16, q16, wave = _lane_ids(unit_zero)
+        a_view = _dma_view(
+            buf_base_i64(q) + fx.Int64(m_tile) * fx.Int64(bm * inter_dim),
+            bm * inter_dim,
+        )
+        s_view = _dma_view(
+            buf_base_i64(qs) + fx.Int64(m_tile) * fx.Int64(sc_bytes), sc_bytes
+        )
+        wbuf = ptr_buf_tensor(w, fx.Int32, unit_elems=4)
+        blk = n_tile * fx.Int32(g2_cols // 16) + wave
+        blocks = [blk * fx.Int32(inter_dim) + q16 * 16 + l16]
+        load_w = _w_loader(
+            wbuf=wbuf,
+            swbuf=None,
+            blocks=blocks,
+            scale_rows=[],
+            k_dim=inter_dim,
+            w_cm=w_cm,
+            k0=0,
+        )
+        w_ring = [load_all(load_w(k)) for k in range(ring.pf)]
+        # The lane's four output channels and their scales, loaded ahead of the K loop.
+        ch = blk * fx.Int32(16) + q16 * fx.Int32(4)
+        ws_out = _f32x4(
+            buf_copy_load(
+                ptr_buf_tensor(ws, fx.Int32, unit_elems=4),
+                ch >> fx.Int32(2),
+                fx.Int32,
+                4,
+            )
+        )
+        a_src = [
+            (
+                d,
+                (d >> fx.Int32(1)) * (kt * 2 * _SLOT)
+                + (d & fx.Int32(1)) * _SLOT
+                + lane * 16,
+            )
+            for d in ring.slot_ids(wave, nw)
+        ]
+
+        def issue(t):
+            if t >= kt:
+                return
+            for d, src in a_src:
+                _dma(
+                    ring.atom,
+                    a_view,
+                    src,
+                    lds_i8,
+                    fx.Int32((t % ring.nbuf) * ring.pitch) + d * _SLOT,
+                    t * 2 * _SLOT,
+                )
+            if t == 0:
+                for qr in range(sc_rounds):
+                    c = wave + fx.Int32(nw * qr)
+                    _dma(
+                        ring.atom,
+                        s_view,
+                        c * _SLOT + lane * 16,
+                        lds_i8,
+                        fx.Int32(sc_base) + c * _SLOT,
+                        0,
+                    )
+            rocdl.asyncmark()
+
+        def read_sa(k):
+            return [
+                _scale_byte(
+                    _lds_i32(
+                        lds_base, fx.Int32(sc_base + (mi * kt + k) * 64) + l16 * 4, 1
+                    ),
+                    q16,
+                )
+                for mi in range(ring.mr)
+            ]
+
+        one = fx.Int32(_E8M0_ONE)
+
+        def mma(k, mi, c, acc, wk, a, sa):
+            wv, _sv = wk
+            return _mfma8(atom, acc, wv[c], a, one, sa[mi])
+
+        acc = ring.run(
+            issue=issue,
+            load_w=load_w,
+            read_a=lambda k, mi: ring.fragment(lds_base, lane, k, mi),
+            read_sa=read_sa,
+            mma=mma,
+            w_ring=w_ring,
+        )
+        # Lane (l16, q16) of accumulator mi: output channels ch .. ch + 4, row 16 mi + l16 -- four BF16
+        # values, one 8-byte store.
+        out_rows = ptr_buf_tensor(
+            out,
+            fx.Int32,
+            unit_elems=2,
+            num_records_bytes=rows * fx.Int32(model_dim * 2),
+        )
+        for mi in range(ring.mr):
+            r = m_tile * fx.Int32(bm) + fx.Int32(mi * 16) + l16
+            words = (Vec(acc[mi][0]) * ws_out).to(fx.BFloat16).bitcast(fx.Int32)
+            idx = (r * fx.Int32(model_dim) + ch) >> fx.Int32(2)
+            buf_copy_store(
+                out_rows,
+                (r < rows).select(idx, fx.Int32(_OOB_UNIT8)),
+                words,
+                fx.Int32,
+                unit_elems=2,
+                cache_modifier=out_cm,
+            )
+
+    return tile
+
+
+# --- The claim loop the persistent kernel runs. ---
+
+
+@flyc.jit
+def run_shared_units(
+    lds_raw,
+    mbox_dw,
+    generation,
+    is_reset_cta,
+    sh_x,
+    sh_xs,
+    sh_gu,
+    sh_gus,
+    sh_dn,
+    sh_dns,
+    sh_out,
+    sh_ws,
+    sh_rows,
+    *,
+    layout,
+    act,
+    situ_beta,
+    situ_linear_beta,
+    swiglu_limit,
+):
+    """Claim and run shared-expert units until no unit is left. Rank-local; all threads of the CTA.
+
+    The units come from the claim head of the generation parity: first all GEMM1 units, then all GEMM2
+    units, ordered by weight slice, so that the m-tiles of one slice read it at the same time. The last
+    GEMM1 unit of an m-tile writes the generation to the m-tile's ready word and resets its count. A GEMM2
+    unit waits for that word. No GEMM1 unit waits, and each one is claimed before all GEMM2 units, so the
+    wait always ends. ``is_reset_cta``: the CTA that sets the head of the other parity to zero for the
+    next launch. ``mbox_dw``: an LDS word after the bytes of the tiles.
+    """
+    tx = fx.Int32(gpu.thread_id("x"))
+    lds_base = fx.Int32(fx.ptrtoint(lds_raw))
+    lds_i8 = fx.recast_iter(fx.Int8, lds_raw)
+    lds_f32 = fx.recast_iter(fx.Float32, lds_raw)
+    box = fx.add_offset(fx.recast_iter(fx.Int32, lds_raw), mbox_dw)
+    box_view = fx.make_view(box, fx.make_layout(1, 1))
+    ws = fx.Int64(comm_ops.wave_uniform_i64(sh_ws))
+    parity = generation & fx.Int64(1)
+    head = ws + fx.Int64(SharedLayout.HEAD * 4) + parity * fx.Int64(4)
+    epoch = fx.Int32(generation)
+    if is_reset_cta & (tx == fx.Int32(0)):
+        comm_ops.store_i32_global_agent_release(
+            ws + fx.Int64(SharedLayout.HEAD * 4) + (fx.Int64(1) - parity) * fx.Int64(4),
+            fx.Int32(0),
+        )
+    act_q = ws + fx.Int64(layout.act_off)
+    act_s = ws + fx.Int64(layout.act_scale_off)
+    g1 = make_shared_gemm1(
+        layout=layout,
+        act=act,
+        situ_beta=situ_beta,
+        situ_linear_beta=situ_linear_beta,
+        swiglu_limit=swiglu_limit,
+    )
+    g2 = make_shared_gemm2(layout=layout)
+    n_mt = (sh_rows + fx.Int32(layout.bm - 1)) // fx.Int32(layout.bm)
+    g1_units = n_mt * fx.Int32(layout.n1)
+    units = n_mt * fx.Int32(layout.n1 + layout.n2)
+    active = fx.Int32(1) == fx.Int32(1)
+    while active:
+        gpu.barrier()
+        if tx == fx.Int32(0):
+            claim = fx.Int32(comm_ops.atomic_add_agent(head, fx.Int32(1)))
+            fx.ptr_store(Vec.from_elements([claim], fx.Int32), box)
+        gpu.barrier()
+        u = fx.Int32(rocdl.readfirstlane(T.i32, fx.Int32(Vec(box_view.load())[0])))
+        if u < g1_units:
+            n1 = u // n_mt
+            m1 = u - n1 * n_mt
+            g1(
+                lds_base=lds_base,
+                lds_i8=lds_i8,
+                lds_f32=lds_f32,
+                x=sh_x,
+                xs=sh_xs,
+                w=sh_gu,
+                ws=sh_gus,
+                q=act_q,
+                qs=act_s,
+                m_tile=m1,
+                n_tile=n1,
+                rows=sh_rows,
+            )
+            fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+            gpu.barrier()
+            if tx == fx.Int32(0):
+                cnt = ws + fx.Int64(layout.cnt_off * 4) + fx.Int64(m1) * fx.Int64(4)
+                if fx.Int32(comm_ops.atomic_add_agent(cnt, fx.Int32(1))) == fx.Int32(
+                    layout.n1 - 1
+                ):
+                    comm_ops.store_i32_global_agent_release(
+                        ws
+                        + fx.Int64(layout.ready_off * 4)
+                        + fx.Int64(m1) * fx.Int64(4),
+                        epoch,
+                    )
+                    comm_ops.atomic_add_agent(cnt, fx.Int32(-layout.n1))
+        if (u >= g1_units) & (u < units):
+            v = u - g1_units
+            n2 = v // n_mt
+            m2 = v - n2 * n_mt
+            if tx == fx.Int32(0):
+                comm_ops.wait_i32_until_equals(
+                    ws + fx.Int64(layout.ready_off * 4) + fx.Int64(m2) * fx.Int64(4),
+                    epoch,
+                )
+            gpu.barrier()
+            # The activation went past L2 before the epoch: only this CU's L1 can be stale.
+            comm_ops.invalidate_l1()
+            g2(
+                lds_base=lds_base,
+                lds_i8=lds_i8,
+                q=act_q,
+                qs=act_s,
+                w=sh_dn,
+                ws=sh_dns,
+                out=sh_out,
+                m_tile=m2,
+                n_tile=n2,
+                rows=sh_rows,
+            )
+            fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
+        active = u < units
+    gpu.barrier()
+
+
+# --- Host side. ---
+
+
+class SharedExpertInput:
+    """The shared expert of one ``MegaMoEInternode.forward(shared_in=)`` call.
+
+    ``x_fp8`` / ``x_scale``: the rows of the call, quantized per token: E4M3 ``[rows, model_dim]`` and FP32
+    ``[rows]`` or ``[rows, 1]`` (for example from ``aiter.dynamic_per_token_scaled_quant``).
+    ``gate_up`` / ``gate_up_scale``: the ``[gate | up]`` E4M3 weight ``[2 inter, model_dim]`` in the (16, 16)
+    preshuffle and its FP32 channel scales ``[2 inter]``. ``down`` / ``down_scale``: the same for
+    ``[model_dim, inter]``. These are the tensors of a per-token FP8 dense MLP (``gemm_a8w8_bpreshuffle``).
+    The kernel reads them as they are.
+    """
+
+    def __init__(self, x_fp8, x_scale, gate_up, gate_up_scale, down, down_scale):
+        self.x_fp8, self.x_scale = x_fp8, x_scale
+        self.gate_up, self.gate_up_scale = gate_up, gate_up_scale
+        self.down, self.down_scale = down, down_scale
+
+    @property
+    def rows(self) -> int:
+        return int(self.x_fp8.shape[0])
+
+    def check(self, layout: SharedLayout, device) -> None:
+        """Raise ValueError unless the tensors fit ``layout`` (metadata only)."""
+        rows, h, i = self.rows, layout.model_dim, layout.inter_dim
+        if not 0 <= rows <= layout.max_rows:
+            raise ValueError(
+                f"shared_in rows must be in [0, {layout.max_rows}], got {rows}"
+            )
+        fp8 = (torch.float8_e4m3fn,)
+        for name, t, dtypes_ok, numel in (
+            ("x_fp8", self.x_fp8, fp8, rows * h),
+            ("x_scale", self.x_scale, (torch.float32,), rows),
+            ("gate_up", self.gate_up, fp8, 2 * i * h),
+            ("gate_up_scale", self.gate_up_scale, (torch.float32,), 2 * i),
+            ("down", self.down, fp8, h * i),
+            ("down_scale", self.down_scale, (torch.float32,), h),
+        ):
+            if not isinstance(t, torch.Tensor) or t.dtype not in dtypes_ok:
+                raise ValueError(f"shared_in.{name} must be a {dtypes_ok[0]} tensor")
+            if t.numel() != numel or not t.is_contiguous() or t.device != device:
+                raise ValueError(
+                    f"shared_in.{name} must be contiguous with {numel} elements on {device}"
+                )
+            if t.data_ptr() % 16:
+                raise ValueError(f"shared_in.{name} must be 16-byte aligned")
+        if self.x_fp8.dim() != 2 or int(self.x_fp8.shape[1]) != h:
+            raise ValueError(f"shared_in.x_fp8 must be [rows, {h}]")
+
+    def tensors(self):
+        return (
+            self.x_fp8,
+            self.x_scale,
+            self.gate_up,
+            self.gate_up_scale,
+            self.down,
+            self.down_scale,
+        )
+
+
+def compile_shared_test(
+    *,
+    which,
+    layout,
+    act="situv2",
+    situ_beta=1.0,
+    situ_linear_beta=1.0,
+    swiglu_limit=None,
+):
+    """A standalone kernel of one shared GEMM for op_tests: one workgroup per unit.
+
+    ``which`` 1: (x, xs, w, ws, q, qs, rows) -> GEMM1; 2: (q, qs, w, ws, out, -, rows) -> GEMM2.
+    Returns (launch, units per m-tile).
+    """
+    nw = layout.nw
+    n_units = layout.n1 if which == 1 else layout.n2
+    pool_bytes = layout.lds_bytes()
+    body = (
+        make_shared_gemm1(
+            layout=layout,
+            act=act,
+            situ_beta=situ_beta,
+            situ_linear_beta=situ_linear_beta,
+            swiglu_limit=swiglu_limit,
+        )
+        if which == 1
+        else make_shared_gemm2(layout=layout)
+    )
+
+    @fx.struct
+    class Storage:
+        pool: fx.Array[fx.Int8, pool_bytes, 16]
+
+    @flyc.kernel(
+        name=f"megamoe_internode_shared_test_g{which}_{layout.name}_w{nw}",
+        known_block_size=[nw * 64, 1, 1],
+    )
+    def kernel(
+        a0: fx.Int64,
+        a1: fx.Int64,
+        a2: fx.Int64,
+        a3: fx.Int64,
+        a4: fx.Int64,
+        a5: fx.Int64,
+        rows: fx.Int32,
+    ):
+        lds = fx.SharedAllocator().allocate(Storage).peek()
+        lds_base = fx.Int32(fx.ptrtoint(lds.pool.ptr))
+        lds_i8 = fx.recast_iter(fx.Int8, lds.pool.ptr)
+        lds_f32 = fx.recast_iter(fx.Float32, lds.pool.ptr)
+        unit = fx.Int32(fx.block_idx.x)
+        m_tile = fx.Int32(rocdl.readfirstlane(T.i32, unit // fx.Int32(n_units)))
+        n_tile = fx.Int32(rocdl.readfirstlane(T.i32, unit)) - m_tile * fx.Int32(n_units)
+        if fx.const_expr(which == 1):
+            body(
+                lds_base=lds_base,
+                lds_i8=lds_i8,
+                lds_f32=lds_f32,
+                x=a0,
+                xs=a1,
+                w=a2,
+                ws=a3,
+                q=a4,
+                qs=a5,
+                m_tile=m_tile,
+                n_tile=n_tile,
+                rows=rows,
+            )
+        else:
+            body(
+                lds_base=lds_base,
+                lds_i8=lds_i8,
+                q=a0,
+                qs=a1,
+                w=a2,
+                ws=a3,
+                out=a4,
+                m_tile=m_tile,
+                n_tile=n_tile,
+                rows=rows,
+            )
+
+    @flyc.jit
+    def launch(
+        a0: fx.Int64,
+        a1: fx.Int64,
+        a2: fx.Int64,
+        a3: fx.Int64,
+        a4: fx.Int64,
+        a5: fx.Int64,
+        rows: fx.Int32,
+        grid: fx.Int32,
+        stream: fx.Stream,
+    ):
+        kernel(
+            a0,
+            a1,
+            a2,
+            a3,
+            a4,
+            a5,
+            rows,
+            value_attrs={
+                "rocdl.waves_per_eu": nw // 4,
+                "rocdl.flat_work_group_size": f"{nw * 64},{nw * 64}",
+            },
+        ).launch(grid=(fx.Int64(grid), 1, 1), block=(nw * 64, 1, 1), stream=stream)
+
+    return launch, n_units

@@ -59,6 +59,7 @@ from .gemm import (
     _gemm1_body,
 )
 from .layout import MAX_FUSED_TOKENS_PER_RANK, Stage1ArenaLayout
+from .shared_expert import SharedLayout, run_shared_units
 
 BK = 256
 CCO_TICKET = 0
@@ -112,12 +113,18 @@ def _compile_stage1(
     gda_peer_stride: int = 1,
     gda_peer_lane: int = 0,
     gda_physical_width: int = 0,
+    shared: SharedLayout | None = None,
 ):
     """Compile one EP16 Stage-1 persistent-kernel shape specialization.
 
     ``group_ready`` (single fused kernel): GMM1 writes h1 write-through and
     counts its jobs per physical tile group; the last job of a group stores
     the generation into ``h1_grp_sync`` so GEMM2 can start on that group.
+
+    ``shared`` (single fused kernel only, ``s1_body(sh_args=)``): the kernel also computes a shared expert
+    of the rows of this rank (shared_expert.py). The CTAs that get to GMM1 claim its units before their
+    first ready-queue job, while the dispatch is in flight. It is rank-local: the cross-rank protocol does
+    not change.
 
     ``arena_ptr`` is the base of the one registered two-kernel window.
     ``stage2_window_offset`` locates the logical :class:`Stage2ArenaLayout`
@@ -354,6 +361,13 @@ def _compile_stage1(
     # processes BM*G rows and needs BM*G*BN*4 accumulator bytes. Sizing for BM
     # silently writes out of bounds.
     _, _, _, lds_bytes = _bm_constants(GBM, BN, kh_tile, k_tiles_total)
+    if shared is not None:
+        # The shared units use the GMM1 LDS. The job mailbox stays after both.
+        if shared.nw != WAVES:
+            raise ValueError(
+                f"shared expert layout has {shared.nw} waves, Stage-1 CTAs {WAVES}"
+            )
+        lds_bytes = max(lds_bytes, shared.lds_bytes())
     assert lds_bytes % 16 == 0
     NC_MBOX_DW = lds_bytes // 4  # Ready-queue job broadcast after all GEMM1 LDS.
     lds_alloc_bytes = lds_bytes + 16
@@ -469,6 +483,7 @@ def _compile_stage1(
             else ""
         )
         + "_rq_bounded_ac1_mgloop_c1"
+        + (f"_{shared.name}" if shared is not None else "")
         + ("_recv_status" if BOUNDED_RECV else "")
         # Compile rail CQ polling in CCQE mode.
         + ("_ccqe" if _rail_ccqe() else "")
@@ -489,7 +504,14 @@ def _compile_stage1(
         w1scale: fx.Int64,
         ntokens: fx.Int32,
         lds_raw=None,
+        sh_args=None,
     ):
+        if const_expr(shared is not None and sh_args is None):
+            raise ValueError(
+                "Stage-1 compiled with a shared expert runs in the single kernel only"
+            )
+        # sh_args (``shared``): the addresses of x, x scales, gate_up, its scales, down, its scales, the
+        # output and the workspace, then the row count.
         # Single fused kernel (group_ready, caller's LDS): Stage1 hands generation to Stage2.
         gen_lds = group_ready and lds_raw is not None
         if const_expr(lds_raw is None):
@@ -2338,6 +2360,26 @@ def _compile_stage1(
         if is_compute:
             if const_expr(not split_local):
                 _rq_pad_tails()
+            if const_expr(shared is not None):
+                # Shared-expert units first. Most GMM1 jobs are published only after the remote rows
+                # arrive (tails are sealed after all comm EOS), so this uses the dispatch wait. A CTA
+                # that gets here after its fanout usually finds no unit and goes to GMM1.
+                # shared.ctas limits the claimers to the last entry tickets. The last ticket always
+                # claims, so all units run.
+                gpu.barrier()
+                if ticket >= fx.Int32(worker_blocks - (shared.ctas or worker_blocks)):
+                    run_shared_units(
+                        lds_raw,
+                        NC_MBOX_DW,
+                        generation,
+                        ticket == fx.Int32(worker_blocks - 1),
+                        *sh_args,
+                        layout=shared,
+                        act=activation,
+                        situ_beta=situ_beta,
+                        situ_linear_beta=situ_linear_beta,
+                        swiglu_limit=swiglu_limit,
+                    )
             # Claim job j and queue entry q=j//GNB. Wait for its generation marker, or
             # exit once global sealing confirms q exceeds the total groups. The mailbox
             # follows GMM1 LDS without overlapping the A ring.
@@ -2546,6 +2588,7 @@ def _compile_stage1(
     launch_stage1.xcd_inv_off = int(off("xcd_l2_inv"))
     launch_stage1.buffer_regions = buffer_regions
     launch_stage1.group_sync_tail = 4 * GR_N
+    launch_stage1.shared = shared
     return launch_stage1
 
 
