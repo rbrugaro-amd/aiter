@@ -588,7 +588,7 @@ def run_shared_units(
     head = ws + fx.Int64(SharedLayout.HEAD * 4) + parity * fx.Int64(4)
     epoch = fx.Int32(generation)
     if is_reset_cta & (tx == fx.Int32(0)):
-        comm_ops.store_i32_global(
+        comm_ops.store_i32_global_agent_release(
             ws + fx.Int64(SharedLayout.HEAD * 4) + (fx.Int64(1) - parity) * fx.Int64(4),
             fx.Int32(0),
         )
