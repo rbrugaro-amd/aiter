@@ -208,7 +208,8 @@ def parse_args(argv=None):
         action="store_true",
         help="fused path: also compute the network's shared expert in the kernel (shared_dims)",
     )
-    p.add_argument("--shared-block-m", type=int, default=64, choices=(32, 64))
+    p.add_argument("--shared-block-m", type=int, default=64, choices=(32, 64, 128, 192))
+    p.add_argument("--shared-prefetch", type=int, default=2)
     p.add_argument(
         "--shared-ctas",
         type=int,
@@ -1970,6 +1971,7 @@ class Runner:
                         "shared_expert_dims": self.net["shared_dims"],
                         "shared_block_m": args.shared_block_m,
                         "shared_ctas": args.shared_ctas,
+                        "shared_prefetch": args.shared_prefetch,
                     }
                     if args.shared_in
                     else {}

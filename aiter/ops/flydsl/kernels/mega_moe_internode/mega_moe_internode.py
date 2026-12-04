@@ -63,7 +63,7 @@ from .mega_moe_internode_config import (
     select_stage2_waves,
 )
 from .quant import get_rail_record_quant
-from .shared_expert import SHARED_BLOCK_M, SharedExpertInput, SharedLayout
+from .shared_expert import SHARED_BLOCK_M, SHARED_PREFETCH, SharedExpertInput, SharedLayout
 from .single_kernel import compile_single_kernel
 from .stage1 import WORKER_BLOCKS, compile_stage1
 from .stage2 import (
@@ -300,7 +300,8 @@ class MegaMoEInternode:
       size may differ from ``model_dim`` (a latent MoE). The CTAs that would
       wait for their first GEMM1 job run it; ``forward(shared_in=)`` passes
       its tensors and returns its BF16 rows next to the routed ones;
-    * ``shared_block_m``: the shared expert's m-tile rows (32 or 64);
+    * ``shared_block_m``: the shared expert's m-tile rows (32, 64, 128 or 192);
+    * ``shared_prefetch``: 128-K weight steps a wave keeps in flight (1-6);
     * ``shared_ctas``: how many CTAs run the shared expert (the last entry
       tickets; 0, the default: every CTA that reaches GEMM1).
 
@@ -335,7 +336,8 @@ class MegaMoEInternode:
         gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True,
         live_rail_rows: bool = True, defer_return_reap: bool = True,
         shared_expert_dims: tuple[int, int] | None = None,
-        shared_block_m: int = SHARED_BLOCK_M, shared_ctas: int = 0):
+        shared_block_m: int = SHARED_BLOCK_M, shared_ctas: int = 0,
+        shared_prefetch: int = SHARED_PREFETCH):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -400,7 +402,8 @@ class MegaMoEInternode:
         self._shared = (
             None if shared_expert_dims is None else SharedLayout(
                 model_dim=int(shared_expert_dims[0]), inter_dim=int(shared_expert_dims[1]),
-                bm=int(shared_block_m), nw=8, max_rows=self.mtpr, ctas=int(shared_ctas))
+                bm=int(shared_block_m), nw=8, max_rows=self.mtpr, ctas=int(shared_ctas),
+                pf=int(shared_prefetch))
         )
         self._w1 = _as_bytes(w1)
         self._w1_scale = _as_bytes(w1_scale)

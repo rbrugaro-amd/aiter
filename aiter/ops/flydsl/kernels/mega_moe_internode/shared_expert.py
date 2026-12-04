@@ -71,9 +71,9 @@ __all__ = [
 
 # Rows of an m-tile (default; 32 or 64). 64 halves the weight reads of a ~150-row decode step against 32.
 SHARED_BLOCK_M = 64
-# Ring stages: weights pf 128-K steps ahead, nbuf LDS stages (as v41_shared_expert).
-_PF1, _NB1 = 2, 4
-_PF2, _NB2 = 2, 4
+# Ring stages: weights pf 128-K steps ahead (default), nbuf = pf + 2 LDS stages. A unit streams its weight slice
+# through one CU, so the bytes it keeps in flight (pf steps) bound its bandwidth.
+SHARED_PREFETCH = 2
 # E8M0 1.0: the MFMA block scale of the per-token / per-channel operands (their FP32 scales are applied
 # to the accumulators).
 _E8M0_ONE = 127
@@ -86,7 +86,8 @@ class SharedLayout:
 
     ``model_dim`` / ``inter_dim``: the shared expert's hidden and intermediate sizes; ``bm``: m-tile rows;
     ``nw``: waves of the CTA; ``max_rows``: rows a call may have (the operator's ``max_tok_per_rank``);
-    ``ctas``: how many CTAs claim units (the last ``ctas`` entry tickets; 0: every CTA that reaches GMM1).
+    ``ctas``: how many CTAs claim units (the last ``ctas`` entry tickets; 0: every CTA that reaches GMM1);
+    ``pf``: 128-K steps of weights a wave loads ahead (``nbuf = pf + 2`` activation stages in LDS).
     The rank-local workspace holds, in int32 words, the two parity claim heads (``HEAD``), one GEMM1
     count and one ready epoch per m-tile (``cnt_off`` / ``ready_off``), then the MXFP8 activation and its
     scales (``act_off`` / ``act_scale_off``, bytes).
@@ -95,7 +96,15 @@ class SharedLayout:
     HEAD = 0
 
     def __init__(
-        self, *, model_dim, inter_dim, bm=SHARED_BLOCK_M, nw=8, max_rows, ctas=0
+        self,
+        *,
+        model_dim,
+        inter_dim,
+        bm=SHARED_BLOCK_M,
+        nw=8,
+        max_rows,
+        ctas=0,
+        pf=SHARED_PREFETCH,
     ):
         self.model_dim, self.inter_dim = int(model_dim), int(inter_dim)
         self.bm, self.nw, self.max_rows, self.ctas = (
@@ -106,19 +115,26 @@ class SharedLayout:
         )
         if self.ctas < 0:
             raise ValueError("shared expert ctas must be >= 0")
+        self.pf = int(pf)
+        self.nbuf = self.pf + 2
+        if not 1 <= self.pf <= 6:
+            raise ValueError(f"shared expert prefetch must be in [1, 6], got {self.pf}")
         self.g1_cols = 16 * self.nw
         self.g2_cols = 16 * self.nw
-        if self.bm not in (32, 64):
-            raise ValueError(f"shared expert block_m must be 32 or 64, got {self.bm}")
+        if self.bm not in (32, 64, 128, 192):
+            raise ValueError(
+                f"shared expert block_m must be 32, 64, 128 or 192, got {self.bm}"
+            )
         if self.nw not in (4, 8):
             raise ValueError(f"shared expert waves must be 4 or 8, got {self.nw}")
         if self.model_dim % self.g2_cols or self.model_dim % 512:
             raise ValueError(
                 f"shared model_dim {self.model_dim} must be a multiple of {max(self.g2_cols, 512)}"
             )
-        if self.inter_dim % self.g1_cols or self.inter_dim % (_STEP_K * _NB2):
+        if self.inter_dim % self.g1_cols or self.inter_dim < _STEP_K * self.nbuf:
             raise ValueError(
-                f"shared inter_dim {self.inter_dim} must be a multiple of {max(self.g1_cols, _STEP_K * _NB2)}"
+                f"shared inter_dim {self.inter_dim} must be a multiple of {self.g1_cols} "
+                f"and at least {_STEP_K * self.nbuf}"
             )
         # The GEMM1 row pass gives each lane 8 columns of a row; a pass covers nw * 64 * 8 / g1_cols rows.
         if self.bm % (self.nw * 64 * 8 // self.g1_cols):
@@ -147,6 +163,7 @@ class SharedLayout:
             self.nw,
             self.max_rows,
             self.ctas,
+            self.pf,
         )
 
     # Part of compile_stage1's cache key.
@@ -159,22 +176,24 @@ class SharedLayout:
     def __repr__(self):
         return (
             f"SharedLayout(model_dim={self.model_dim}, inter_dim={self.inter_dim}, bm={self.bm}, nw={self.nw}, "
-            f"max_rows={self.max_rows}, ctas={self.ctas})"
+            f"max_rows={self.max_rows}, ctas={self.ctas}, pf={self.pf})"
         )
 
     @property
     def name(self):
-        return f"sh{self.model_dim}i{self.inter_dim}m{self.bm}" + (
-            f"c{self.ctas}" if self.ctas else ""
+        return (
+            f"sh{self.model_dim}i{self.inter_dim}m{self.bm}"
+            + (f"c{self.ctas}" if self.ctas else "")
+            + (f"p{self.pf}" if self.pf != SHARED_PREFETCH else "")
         )
 
     def lds_bytes(self):
         """LDS bytes the GEMM1 / GEMM2 tiles use from the start of the pool."""
         stage = self.bm // 16 * 2 * _SLOT
-        g1 = _NB1 * stage
+        g1 = self.nbuf * stage
         staging = self.bm * self.g1_cols * 4
         g2 = (
-            _NB2 * stage
+            self.nbuf * stage
             + _rounds(self.bm * self.inter_dim // 32, self.nw) * self.nw * _SLOT
         )
         return max(g1, staging, g2)
@@ -222,7 +241,13 @@ def make_shared_gemm1(
     kt = model_dim // _STEP_K
     kt2 = inter_dim // _STEP_K
     ring = _Ring(
-        kt=kt, mr=bm // 16, a_bytes=_STEP_K, n_mma=2, nw=nw, pf=_PF1, nbuf=_NB1
+        kt=kt,
+        mr=bm // 16,
+        a_bytes=_STEP_K,
+        n_mma=2,
+        nw=nw,
+        pf=layout.pf,
+        nbuf=layout.nbuf,
     )
 
     def tile(*, lds_base, lds_i8, lds_f32, x, xs, w, ws, q, qs, m_tile, n_tile, rows):
@@ -253,7 +278,7 @@ def make_shared_gemm1(
             w_cm=w_cm,
             k0=0,
         )
-        w_ring = [load_all(load_w(k)) for k in range(_PF1)]
+        w_ring = [load_all(load_w(k)) for k in range(ring.pf)]
 
         # The epilogue's scales, loaded ahead of the K loop: the lane's four gate / up channels and the
         # row scale of each of its row blocks (rows past ``rows`` read 0 and stay 0).
@@ -293,7 +318,7 @@ def make_shared_gemm1(
                     x_view,
                     src,
                     lds_i8,
-                    fx.Int32((t % _NB1) * ring.pitch) + d * _SLOT,
+                    fx.Int32((t % ring.nbuf) * ring.pitch) + d * _SLOT,
                     t * _STEP_K,
                 )
             rocdl.asyncmark()
@@ -418,11 +443,17 @@ def make_shared_gemm2(*, layout, w_cm=0):
     g2_cols = layout.g2_cols
     kt = inter_dim // _STEP_K
     ring = _Ring(
-        kt=kt, mr=bm // 16, a_bytes=_STEP_K, n_mma=1, nw=nw, pf=_PF2, nbuf=_NB2
+        kt=kt,
+        mr=bm // 16,
+        a_bytes=_STEP_K,
+        n_mma=1,
+        nw=nw,
+        pf=layout.pf,
+        nbuf=layout.nbuf,
     )
     sc_bytes = bm * inter_dim // 32
     sc_rounds = _rounds(sc_bytes, nw)
-    sc_base = _NB2 * ring.pitch
+    sc_base = ring.nbuf * ring.pitch
 
     def tile(*, lds_base, lds_i8, q, qs, w, ws, out, m_tile, n_tile, rows, out_cm=0):
         atom = _f8_atom()
@@ -447,7 +478,7 @@ def make_shared_gemm2(*, layout, w_cm=0):
             w_cm=w_cm,
             k0=0,
         )
-        w_ring = [load_all(load_w(k)) for k in range(_PF2)]
+        w_ring = [load_all(load_w(k)) for k in range(ring.pf)]
         # The lane's four output channels and their scales, loaded ahead of the K loop.
         ch = blk * fx.Int32(16) + q16 * fx.Int32(4)
         ws_out = _f32x4(
@@ -477,7 +508,7 @@ def make_shared_gemm2(*, layout, w_cm=0):
                     a_view,
                     src,
                     lds_i8,
-                    fx.Int32((t % _NB2) * ring.pitch) + d * _SLOT,
+                    fx.Int32((t % ring.nbuf) * ring.pitch) + d * _SLOT,
                     t * 2 * _SLOT,
                 )
             if t == 0:
