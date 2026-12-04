@@ -100,10 +100,27 @@ def reference_gate_up(x_q, x_scale, gu, gus):
     return y.to(torch.bfloat16).float()
 
 
-def reference_chain(x_q, x_scale, gu, gus, dn, dns, inter_dim):
-    """The dense chain: gate_up -> SiTUv2 -> per-token FP8 -> down, BF16 rows."""
+def gated_act(gate, up, act="situv2", beta=BETA, linear_beta=LINEAR_BETA):
+    if act == "situv2":
+        return situv2(gate, up, beta, linear_beta)
+    return torch.nn.functional.silu(gate) * up
+
+
+def reference_chain(
+    x_q,
+    x_scale,
+    gu,
+    gus,
+    dn,
+    dns,
+    inter_dim,
+    act="situv2",
+    beta=BETA,
+    linear_beta=LINEAR_BETA,
+):
+    """The dense chain: gate_up -> activation -> per-token FP8 -> down, BF16 rows."""
     gate, up = reference_gate_up(x_q, x_scale, gu, gus).split(inter_dim, dim=-1)
-    a_q, a_scale = per_token_fp8(situv2(gate, up))
+    a_q, a_scale = per_token_fp8(gated_act(gate, up, act, beta, linear_beta))
     return ((a_q.float() @ dn.float().t()) * a_scale[:, None] * dns[None, :]).to(
         torch.bfloat16
     )

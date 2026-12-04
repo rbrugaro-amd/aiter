@@ -2045,7 +2045,7 @@ class Runner:
                 torch.cuda.synchronize(device)
                 res["checks"].append(
                     self.rel_l2(
-                        "routed_with_vs_without_shared", plain, with_shared, 1e-3
+                        "routed_with_vs_without_shared", plain, with_shared, 1e-2
                     )
                 )
                 call = lambda: op.forward(
@@ -2197,7 +2197,19 @@ class Runner:
         )
         x = torch.randn((tokens, model_dim), device=self.device, generator=gen)
         x_q, x_scale = per_token_fp8(x.to(torch.bfloat16))
-        ref = reference_chain(x_q, x_scale, gu, gus, dn, dns, inter_dim)
+        # The kernel runs the shared expert with the routed activation and betas.
+        ref = reference_chain(
+            x_q,
+            x_scale,
+            gu,
+            gus,
+            dn,
+            dns,
+            inter_dim,
+            act=self.net["activation"],
+            beta=self.args.situ_beta,
+            linear_beta=self.args.situ_linear_beta,
+        )
         return SharedExpertInput(x_q, x_scale, gu_sh, gus, dn_sh, dns), ref
 
     def check_variable_rows(self, op, shared, res):

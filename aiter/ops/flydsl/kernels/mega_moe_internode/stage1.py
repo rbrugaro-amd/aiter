@@ -524,6 +524,10 @@ def _compile_stage1(
         live_tokens=None,
         sh_args=None,
     ):
+        if const_expr(shared is not None and sh_args is None):
+            raise ValueError(
+                "Stage-1 compiled with a shared expert runs in the single kernel only"
+            )
         # sh_args (``shared``): the shared expert's (x, x scales, gate_up, its scales, down, its scales,
         # output, workspace) addresses and row count.
         # Single fused kernel (group_ready, caller's LDS): Stage1 hands generation to Stage2.
