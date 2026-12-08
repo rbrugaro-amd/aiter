@@ -4,6 +4,7 @@
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl._mlir.dialects import llvm as _llvm
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import T, as_ir_value
 
@@ -98,6 +99,8 @@ def _gemm1_body(
     k_wave=1,
     epi_splits=1,
     k_stages=kStages,
+    m_blocks=1,
+    i32_has_pair=None,
 ):
     # A-code tile bytes/row: fp4 packs 2 codes/byte (BK/2); fp8 is 1 B/elem (BK).
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
@@ -124,19 +127,29 @@ def _gemm1_body(
     k_split = (
         a_dtype == "fp4"
         and not inline_quant
-        and BM == 128
+        and (BM == 128 or m_blocks > 1)
         and BN == 256
-        and num_waves == 4
+        and (num_waves == 4 or (m_blocks > 1 and num_waves == 8))
         and kMChunks > 1
         and kUnroll >= 1
     )
-    a_reg_depth = min(2, kUnroll) if k_split else 0
+    assert m_blocks == 1 or (
+        k_split and num_waves == 8
+    ), "m_blocks > 1 needs the eight-wave A4W4 BN256 k-split pipeline"
+    # The multi-block tile keeps 128 accumulators per wave at two waves per
+    # SIMD; one A register-staging stage keeps it within the register file.
+    a_reg_depth = min(1 if m_blocks > 1 else 2, kUnroll) if k_split else 0
 
     BN_INT = BN // 2
     b_aux = 2 if use_nt else 0
     M_REPS = BM // 16
     N_REPS = BN // (num_waves * 16)
-    EPILOGUE_M_REPS = 1 if num_waves == 2 else M_REPS
+    # Rows of one epilogue pass: 16 per four waves (eight waves: 32).
+    EPI_ROWS = 16 * num_waves // 4 if num_waves >= 4 else 16
+    EPILOGUE_M_REPS = 1 if num_waves == 2 else BM // EPI_ROWS
+    # A rows one wave stages per K tile, in groups of 8 (kSubBlocks for 4 waves).
+    A_ROWS_W = BM // 8 if num_waves == 8 else BM // 4
+    A_SUBS_W = A_ROWS_W // 8 if num_waves == 8 else kSubBlocks
     B_SCALE_REPS = max(1, N_REPS // 2) if interleave else 2
     wave_n = wave % fx.Int32(num_waves)
     wave_k = wave // fx.Int32(num_waves)
@@ -146,10 +159,47 @@ def _gemm1_body(
     mem_4x1 = fx.make_layout(4, 1)
     mem_8x1 = fx.make_layout(8, 1)
 
+    # m_blocks > 1 (``_mb<n>``): one workgroup tile spans m_blocks consecutive sort
+    # blocks of SORT_BM rows that belong to the same expert, so each B (weight)
+    # fragment a wave loads feeds m_blocks times the MFMAs. m_block_idx stays in
+    # sort-block units (sorted_expert_ids, output scale chunks).
+    SORT_BM = BM // m_blocks
     n_block_idx = bx_i32 % fx.Int32(NUM_N_BLOCKS)
     m_block_idx = bx_i32 // fx.Int32(NUM_N_BLOCKS)
     e = rocdl.readfirstlane(T.i32, as_ir_value(_global_i32_at(arg_eids, m_block_idx)))
-    m_row = m_block_idx * fx.Int32(BM)
+    m_row = m_block_idx * fx.Int32(SORT_BM)
+
+    # Rows of the tile at or past SORT_BM belong to the next sort block. When that
+    # block is not this expert's (a solo block), they are neither computed nor
+    # stored, and their row indices are clamped into this block.
+    def _tile_row(r):
+        if const_expr(m_blocks == 1):
+            return m_row + r
+        hi = r >= fx.Int32(SORT_BM)
+        clamp = hi & (i32_has_pair == fx.Int32(0))
+        return m_row + clamp.select(r - fx.Int32(SORT_BM), r)
+
+    # m_blocks > 1 skips padding: a sort block's token rows are a prefix
+    # (moe_sorting pads at the end of an expert), so n_live (wave-uniform) counts
+    # the 16-row chunks whose first row is a token; a solo block stops at SORT_BM.
+    n_live = None
+    if const_expr(m_blocks > 1):
+        # One load: lane c reads the first row of 16-row chunk c.
+        n_chunks = BM // 16
+        c_row = _tile_row((lane % fx.Int32(n_chunks)) * fx.Int32(16))
+        tok_c = fx.Int32(_global_i32_at(arg_mind, c_row))
+        live_c = (fx.Uint32(tok_c) < fx.Uint32(i32_ntok)) & (lane < fx.Int32(n_chunks))
+        live_c = live_c & (
+            (lane < fx.Int32(SORT_BM // 16)) | (i32_has_pair != fx.Int32(0))
+        )
+        # wave64: the ballot is an i64 mask; only its low 16 bits are used.
+        live_mask = fx.Int32(fx.Int64(rocdl.ballot(T.i64, live_c)))
+        n_live = fx.Int32(1)
+        run = None
+        for c in range_constexpr(1, n_chunks):
+            bit = ((live_mask >> fx.Int32(c)) & fx.Int32(1)) != fx.Int32(0)
+            run = bit if run is None else (run & bit)
+            n_live = n_live + run.select(fx.Int32(1), fx.Int32(0))
 
     lane_div_16 = lane // fx.Int32(16)
     lane_mod_16 = lane % fx.Int32(16)
@@ -157,7 +207,7 @@ def _gemm1_body(
     lane_mod_8 = lane % fx.Int32(8)
 
     aq_num_records = fx.Int64(i32_ntok * fx.Int32(A_ROW_BYTES))
-    _asc_per_mb = max(BM // 32, 1) * kAS_per_chunk_dw * 4
+    _asc_per_mb = max(SORT_BM // 32, 1) * kAS_per_chunk_dw * 4
     ascale_num = fx.Int64(i32_total_m_blocks) * fx.Int64(_asc_per_mb)
 
     # Past 4 GiB the 32-bit buffer cannot reach every expert: re-base W per expert.
@@ -210,8 +260,15 @@ def _gemm1_body(
             )
             cached_actual_row.append(_global_i32_at(arg_mind, idx))
     else:
-        for sub in range_constexpr(kSubBlocks):
-            idx = m_row + wave_n * fx.Int32(BM // 4) + fx.Int32(sub * 8) + lane_div_8
+        for sub in range_constexpr(A_SUBS_W):
+            if const_expr(m_blocks > 1):
+                idx = _tile_row(
+                    wave_n * fx.Int32(A_ROWS_W) + fx.Int32(sub * 8) + lane_div_8
+                )
+            else:
+                idx = (
+                    m_row + wave_n * fx.Int32(BM // 4) + fx.Int32(sub * 8) + lane_div_8
+                )
             actual_row = _global_i32_at(arg_mind, idx)
             if const_expr(a_dtype == "fp8" and BM >= 64):
                 cached_actual_row.append(
@@ -262,7 +319,11 @@ def _gemm1_body(
         elif const_expr(BN == 128):
             np_gate = n_block_idx * fx.Int32(2) + wave_n // fx.Int32(2)
         else:
-            np_gate = n_block_idx * fx.Int32(BN // 64) + wave_n
+            # Eight waves: two adjacent waves share one scale word (see
+            # issue_b_scale_load).
+            np_gate = n_block_idx * fx.Int32(BN // 64) + (
+                wave_n // fx.Int32(2) if num_waves == 8 else wave_n
+            )
         np_list = [np_gate, np_gate + fx.Int32(N_OUT // 64)]
     b_scale_s_base, b_scale_s_base_hi = [], []
     for mw in range_constexpr(B_SCALE_REPS):
@@ -316,8 +377,8 @@ def _gemm1_body(
                     soffset=fx.Int32(kt * KH_TILE) // 4,
                 )
             return
-        for sub in range_constexpr(kSubBlocks):
-            lds_row = wave_n * fx.Int32(BM // 4) + fx.Int32(sub * 8)
+        for sub in range_constexpr(A_SUBS_W):
+            lds_row = wave_n * fx.Int32(A_ROWS_W) + fx.Int32(sub * 8)
             if const_expr(a_dtype == "fp8" and BM >= 64):
                 for row_group in range_constexpr(2):
                     dst_row_base = lds_row + fx.Int32(row_group * 4)
@@ -430,8 +491,8 @@ def _gemm1_body(
 
     def issue_a_load_reg(kt):
         regs = []
-        for sub in range_constexpr(kSubBlocks):
-            lds_row = wave_n * fx.Int32(BM // 4) + fx.Int32(sub * 8)
+        for sub in range_constexpr(A_SUBS_W):
+            lds_row = wave_n * fx.Int32(A_ROWS_W) + fx.Int32(sub * 8)
             mask = _lds_swizzle_mask(lds_row + lane_div_8)
             voffset = ((lane_mod_8 * fx.Int32(16)) ^ mask) + cached_actual_row[
                 sub
@@ -447,8 +508,8 @@ def _gemm1_body(
         return regs
 
     def a_reg_write_lds(slot, regs):
-        for sub in range_constexpr(kSubBlocks):
-            lds_row = wave_n * fx.Int32(BM // 4) + fx.Int32(sub * 8)
+        for sub in range_constexpr(A_SUBS_W):
+            lds_row = wave_n * fx.Int32(A_ROWS_W) + fx.Int32(sub * 8)
             dst = (
                 aq_group_base
                 + fx.Int32(slot * (BM * KH_TILE))
@@ -888,6 +949,10 @@ def _gemm1_body(
                 soffset=s_off // fx.Int32(4),
             )
             bs_slot[mw] = r.load()[0]
+            if const_expr(num_waves == 8):
+                # The odd wave of a pair uses the word's second 16-column tile:
+                # shift its bytes to the positions the opsel_b immediates read.
+                bs_slot[mw] = bs_slot[mw] >> ((wave_n & fx.Int32(1)) * fx.Int32(8))
 
     def _mma(ci, opsel_a, opsel_b, a_frag, b_frag, sa, sb):
         # opsel_a/opsel_b select the e8m0 scale byte in the shared 256-K word and are
@@ -1001,10 +1066,123 @@ def _gemm1_body(
             if const_expr(wt < K_TILES_PER_WAVE):
                 issue_b_scale_load(b_scale_v[slot_b], global_k_tile(wt))
 
+    def _no_sink():
+        # An empty side-effecting asm: keeps the A-fragment LDS reads issued above
+        # it in this block instead of being sunk into the guarded MFMA blocks.
+        _llvm.inline_asm(
+            res=None, operands_=[], asm_string="", constraints="", has_side_effects=True
+        )
+
+    def _chunk_mmas(i, b_slot, a, a_scale, bs_slot, khalf):
+        # Chunk i's MFMAs of one k-half for every N tile J, with the atoms and
+        # operands mfma_cluster gives accumulator (i, J).
+        sa = a_scale[i // 2]
+        for J in range_constexpr(N_REPS):
+            _mma(
+                accm[i][J],
+                (i % 2) + 2 * khalf,
+                2 * khalf + J // 2,
+                a[i][khalf],
+                b_slot[J],
+                sa,
+                bs_slot[J % 2],
+            )
+
+    def a_ds_read_chunk(slot, i, khalf):
+        # FP4 A fragment of 16-row chunk i, k-half khalf (issue_a_ds_read's layout).
+        lds_col = (lane_div_16 * fx.Int32(16) + fx.Int32(khalf * 64)) ^ (
+            _lds_swizzle_mask(lane_mod_16)
+        )
+        lds_row = lane_mod_16 + fx.Int32(i * 16)
+        off = (
+            aq_group_base
+            + fx.Int32(slot * (BM * KH_TILE))
+            + lds_row * fx.Int32(KH_TILE)
+            + lds_col
+        )
+        return _lds_i32x4_frag(off // fx.Int32(16))
+
+    def run_k_slice_ksplit_mb(global_k_tile):
+        # k-split pipeline for a multi-block tile: each of the eight waves covers
+        # all BM rows of its 32 columns (one gate and one up 16-column tile), two
+        # waves per SIMD. B is held in registers and reloaded for the next K tile
+        # as soon as a k-half has consumed it; A goes through the same LDS ring
+        # and register staging as run_k_slice_ksplit. Each k-half runs as
+        # kSubBlocks units of one 32-row sub-block (2 A fragments x N_REPS
+        # MFMAs) whose A fragments are read MB_A_AHEAD units ahead; units of
+        # all-padding sub-blocks are skipped.
+        bh = [[None] * N_REPS for _ in range(2)]
+        a_regs = [None] * a_reg_depth
+        units = [(h, sub) for h in range(2) for sub in range(kSubBlocks)]
+        # issue_a_scale_load's thread mapping covers four waves.
+        if wave_n < fx.Int32(4):
+            issue_a_scale_load()
+        for S in range_constexpr(k_stages):
+            issue_a_load_lds(S, global_k_tile(S))
+        rocdl.sched_barrier(0)
+        for S in range_constexpr(k_stages):
+            issue_b_scale_load(b_scale_v[S], global_k_tile(S))
+        for h in range_constexpr(2):
+            for j in range_constexpr(N_REPS):
+                issue_b_load_half(bh[h], global_k_tile(0), j, h)
+        for d in range_constexpr(a_reg_depth):
+            if const_expr(k_stages + d < K_TILES_PER_WAVE):
+                a_regs[d] = issue_a_load_reg(global_k_tile(k_stages + d))
+
+        for KT in range_constexpr(K_TILES_PER_WAVE):
+            read_slot = KT % kAStages
+            slot_b = KT % k_stages
+            wt = KT + k_stages
+            gpu.barrier()
+            asc_cur = issue_a_scale_ds_read(global_k_tile(KT))
+            if const_expr(wt < K_TILES_PER_WAVE):
+                rocdl.sched_barrier(0)
+                a_reg_write_lds(wt % kAStages, a_regs[KT % a_reg_depth])
+                nxt = wt + a_reg_depth
+                if const_expr(nxt < K_TILES_PER_WAVE):
+                    a_regs[KT % a_reg_depth] = issue_a_load_reg(global_k_tile(nxt))
+                rocdl.sched_barrier(0)
+            a_frag = [[None, None] for _ in range(kMChunks)]
+
+            def read_unit(u):
+                h, sub = units[u]
+                for i in (2 * sub, 2 * sub + 1):
+                    a_frag[i][h] = a_ds_read_chunk(read_slot, i, h)
+
+            for u in range_constexpr(min(MB_A_AHEAD, len(units))):
+                read_unit(u)
+            for u in range_constexpr(len(units)):
+                h, sub = units[u]
+                if const_expr(u + MB_A_AHEAD < len(units)):
+                    read_unit(u + MB_A_AHEAD)
+                _no_sink()
+                if const_expr(sub == 0):
+                    _chunk_mmas(0, bh[h], a_frag, asc_cur, b_scale_v[slot_b], h)
+                    _chunk_mmas(1, bh[h], a_frag, asc_cur, b_scale_v[slot_b], h)
+                else:
+                    if n_live > fx.Int32(2 * sub):
+                        _chunk_mmas(
+                            2 * sub, bh[h], a_frag, asc_cur, b_scale_v[slot_b], h
+                        )
+                        _chunk_mmas(
+                            2 * sub + 1, bh[h], a_frag, asc_cur, b_scale_v[slot_b], h
+                        )
+                if const_expr(sub == kSubBlocks - 1):
+                    rocdl.sched_barrier(0)
+                    if const_expr(KT + 1 < K_TILES_PER_WAVE):
+                        for J in range_constexpr(N_REPS):
+                            issue_b_load_half(bh[h], global_k_tile(KT + 1), J, h)
+                    rocdl.sched_barrier(0)
+            if const_expr(wt < K_TILES_PER_WAVE):
+                issue_b_scale_load(b_scale_v[slot_b], global_k_tile(wt))
+
     def run_k_slice(k_tile_base_const):
         def global_k_tile(local_tile):
             return k_tile_base_const + local_tile
 
+        if const_expr(m_blocks > 1):
+            run_k_slice_ksplit_mb(global_k_tile)
+            return
         if const_expr(k_split):
             run_k_slice_ksplit(global_k_tile)
             return
@@ -1271,6 +1449,66 @@ def _gemm1_body(
     MR_PER_SPLIT = EPILOGUE_M_REPS // epi_splits
     scales_per_mr = [None] * EPILOGUE_M_REPS
 
+    # Eight-wave multi-block tile: the activation is computed in registers, in
+    # the MFMA layout (a lane holds the gate and the up value of the same
+    # elements), and only the activations go through LDS, in one pass. Each
+    # chunk's accumulators are dead once stored, and there is no fp32
+    # accumulator round trip in splits.
+    mb_act_lds = m_blocks > 1
+    ACT_STRIDE = BN_INT + ACC_LDS_PAD_DW
+    if const_expr(mb_act_lds):
+        act_tiles = fx.logical_divide(
+            fx.make_view(
+                fx.recast_iter(fx.Float32, lds_raw_ptr),
+                fx.make_layout(BM * ACT_STRIDE, 1),
+            ),
+            mem_1x1,
+        )
+
+    def store_act_lds():
+        col = wave_n * fx.Int32(16) + lane_mod_16
+
+        def chunk_act(i):
+            gate = fx.Vector(fx.memref_load_vec(accm[i][0]))
+            up = fx.Vector(fx.memref_load_vec(accm[i][1]))
+            res = _activation_mul_batch(
+                [gate[v] for v in range(4)],
+                [up[v] for v in range(4)],
+                act=act,
+                situ_beta=situ_beta,
+                situ_linear_beta=situ_linear_beta,
+                swiglu_limit=swiglu_limit,
+            )
+            for v in range_constexpr(4):
+                row = fx.Int32(i * 16 + v) + lane_div_16 * fx.Int32(4)
+                r = fx.make_rmem_tensor(mem_1x1, fx.Float32)
+                r.store(fx.Vector.from_elements([res[v]], fx.Float32))
+                fx.copy(
+                    acc_copy_atom,
+                    r,
+                    fx.slice(act_tiles, (None, row * fx.Int32(ACT_STRIDE) + col)),
+                )
+
+        # Same 32-row granularity as the MFMA skip: an all-padding sub-block's
+        # rows are never read back (the quant writes zeros for them).
+        for sub in range_constexpr(kSubBlocks):
+            if const_expr(sub == 0):
+                chunk_act(0)
+                chunk_act(1)
+            else:
+                if n_live > fx.Int32(2 * sub):
+                    chunk_act(2 * sub)
+                    chunk_act(2 * sub + 1)
+
+    def act_load(row, col):
+        r = fx.make_rmem_tensor(mem_1x1, fx.Float32)
+        fx.copy(
+            acc_copy_atom,
+            fx.slice(act_tiles, (None, row * fx.Int32(ACT_STRIDE) + col)),
+            r,
+        )
+        return r.load()[0]
+
     def run_epilogue(split):
         # Sorted payloads can exceed 2 GiB. The buffer resource starts at this
         # block's first sorted row in i64, so each lane's byte offset stays below
@@ -1317,10 +1555,13 @@ def _gemm1_body(
                     arg_bias, bias_base + fx.Int32(inter) + out_col
                 )
 
-        for mr in range_constexpr(split * MR_PER_SPLIT, (split + 1) * MR_PER_SPLIT):
-            row_lds = fx.Int32((mr - split * MR_PER_SPLIT) * 16) + m_lane
-            row_local = fx.Int32(mr * 16) + m_lane
-
+        def epi_activation(row_lds):
+            if const_expr(mb_act_lds):
+                base_col = wave_grp * fx.Int32(32) + fx.Int32(8) * kk
+                return [
+                    act_load(row_lds, base_col + fx.Int32(ee))
+                    for ee in range_constexpr(8)
+                ]
             gate_vs = [None] * 8
             up_vs = [None] * 8
             for ee in range_constexpr(8):
@@ -1332,7 +1573,7 @@ def _gemm1_body(
                 if const_expr(enable_bias):
                     gate_vs[ee] = gate_vs[ee] + bias_gate[ee]
                     up_vs[ee] = up_vs[ee] + bias_up[ee]
-            result = _activation_mul_batch(
+            res = _activation_mul_batch(
                 gate_vs,
                 up_vs,
                 act=act,
@@ -1343,7 +1584,45 @@ def _gemm1_body(
             if const_expr(out_dtype == "fp8"):
                 # Match the existing two-stage path: activation is materialized
                 # as BF16 before the inter-stage MXFP8 quantization.
-                result = [value.to(fx.BFloat16).to(fx.Float32) for value in result]
+                res = [value.to(fx.BFloat16).to(fx.Float32) for value in res]
+            return res
+
+        def store_row(mr, row_local, packed0, packed1):
+            # A solo multi-block tile stores only its own sort block's rows.
+            if const_expr(m_blocks > 1 and mr * EPI_ROWS >= SORT_BM):
+                if i32_has_pair != fx.Int32(0):
+                    store_payload(row_local, packed0, packed1)
+            else:
+                store_payload(row_local, packed0, packed1)
+
+        for mr in range_constexpr(split * MR_PER_SPLIT, (split + 1) * MR_PER_SPLIT):
+            row_lds = fx.Int32((mr - split * MR_PER_SPLIT) * EPI_ROWS) + m_lane
+            row_local = fx.Int32(mr * EPI_ROWS) + m_lane
+
+            if const_expr(m_blocks > 1 and mr > 0):
+                # An all-padding 16-row group kept its +0.0 accumulators: skip
+                # the LDS reads and the activation math, keep the quant.
+                r0 = fx.Float32(0.0)
+                r1 = fx.Float32(0.0)
+                r2 = fx.Float32(0.0)
+                r3 = fx.Float32(0.0)
+                r4 = fx.Float32(0.0)
+                r5 = fx.Float32(0.0)
+                r6 = fx.Float32(0.0)
+                r7 = fx.Float32(0.0)
+                if n_live > fx.Int32(mr * EPI_ROWS // 16):
+                    rr = epi_activation(row_lds)
+                    r0 = rr[0]
+                    r1 = rr[1]
+                    r2 = rr[2]
+                    r3 = rr[3]
+                    r4 = rr[4]
+                    r5 = rr[5]
+                    r6 = rr[6]
+                    r7 = rr[7]
+                result = [r0, r1, r2, r3, r4, r5, r6, r7]
+            else:
+                result = epi_activation(row_lds)
 
             local_max = _fabs_f32(result[0])
             for ee in range_constexpr(1, 8):
@@ -1392,7 +1671,8 @@ def _gemm1_body(
                     qscale_raw,
                     1,
                 )
-                store_payload(
+                store_row(
+                    mr,
                     row_local,
                     fx.Vector(packed0).bitcast(fx.Int32)[0],
                     fx.Vector(packed1).bitcast(fx.Int32)[0],
@@ -1408,7 +1688,8 @@ def _gemm1_body(
                         qscale_raw,
                         w,
                     )
-                store_payload(
+                store_row(
+                    mr,
                     row_local,
                     fx.Int32(packed_i32),
                     fx.Int32(0),
@@ -1420,7 +1701,7 @@ def _gemm1_body(
         num_scale_chunks = (
             i32_total_m_blocks
             if native_scale_layout
-            else (i32_total_m_blocks * fx.Int32(BM) + fx.Int32(31)) // fx.Int32(32)
+            else (i32_total_m_blocks * fx.Int32(SORT_BM) + fx.Int32(31)) // fx.Int32(32)
         )
         ascaleout_layout = fx.make_layout(
             (num_scale_chunks, 2, 4, 16), (OUT_AS_PER_CHUNK_DW, 64, 16, 1)
@@ -1492,6 +1773,30 @@ def _gemm1_body(
                     scales_per_mr[0],
                     fx.Int8,
                 )
+            elif const_expr(num_waves == 8):
+                # One 32-row scale chunk per epilogue pass; each thread holds
+                # the scale of row m_lane (0..31) of it.
+                row_half = m_lane >> fx.Int32(4)
+                row_in_16 = m_lane & fx.Int32(15)
+
+                def store_scale_mr(mr):
+                    chunk = m_row // fx.Int32(32) + fx.Int32(mr)
+                    dword_off = _layout_idx(
+                        ascaleout_layout, chunk, ku, scale_wave_grp, row_in_16
+                    )
+                    _scalar_store(
+                        ascaleout_i8_tiles,
+                        dword_off * fx.Int32(4) + ikxdl * fx.Int32(2) + row_half,
+                        scales_per_mr[mr],
+                        fx.Int8,
+                    )
+
+                for mr in range_constexpr(EPILOGUE_M_REPS):
+                    if const_expr(m_blocks > 1 and mr * 32 >= SORT_BM):
+                        if i32_has_pair != fx.Int32(0):
+                            store_scale_mr(mr)
+                    else:
+                        store_scale_mr(mr)
             else:
                 for sub in range_constexpr(kSubBlocks):
                     chunk = m_block_idx * fx.Int32(kSubBlocks) + fx.Int32(sub)
@@ -1509,7 +1814,14 @@ def _gemm1_body(
                         fx.Int16,
                     )
 
-    if const_expr(epi_splits > 1):
+    if const_expr(mb_act_lds):
+        # Every wave is past its last A-fragment read before LDS is reused.
+        gpu.barrier()
+        store_act_lds()
+        gpu.barrier()
+        run_epilogue(0)
+        store_scales()
+    elif const_expr(epi_splits > 1):
         for split in range_constexpr(epi_splits):
             if const_expr(split > 0):
                 gpu.barrier()
@@ -1574,6 +1886,21 @@ def default_epi_splits(BM, BN, k_wave=1, num_waves=4):
     return 1
 
 
+# A multi-block tile pairs sort blocks from the start of each expert. The pair
+# parity of a block comes from counting its expert's blocks right before it; past
+# MB_LOOKBACK of them (more than MB_LOOKBACK * BM rows for one expert) blocks run
+# solo, which stays exact because MB_LOOKBACK is even.
+MB_LOOKBACK = 32
+# Multi-block k-split: A fragments are read this many 32-row units ahead.
+MB_A_AHEAD = 1
+# Multi-block persistent schedule: each workgroup builds the list of leader tiles
+# of up to MB_MAX_BLOCKS sort blocks in LDS (larger launches run m_blocks == 1).
+MB_MAX_BLOCKS = 4096
+MB_SCAN_SLOTS = MB_MAX_BLOCKS // 64
+MB_NXCD = 8
+MB_LIST_BYTES = (MB_MAX_BLOCKS + 2 * MB_SCAN_SLOTS) * 4
+
+
 def compile_gemm1_a4w4_port(
     BM=32,
     use_nt=True,
@@ -1597,8 +1924,20 @@ def compile_gemm1_a4w4_port(
     native_scale_layout=False,
     num_waves=4,
     k_wave=1,
+    m_blocks=1,
 ):
-    """Compile GEMM1 with expert-sorted output."""
+    """Compile GEMM1 with expert-sorted output.
+
+    ``m_blocks`` (``_mb<n>``, n = 2) lets one workgroup tile cover two
+    consecutive sort blocks of BM rows of the same expert (pairs start at each
+    expert's first block), so each weight fragment a wave loads feeds both
+    blocks' rows: eight waves, each computing all 2 * BM rows of 32 columns.
+    The kernel is persistent (one workgroup per CU) over an in-LDS list of the
+    pair tiles, grouped per XCD; padding rows are skipped in 32-row sub-blocks;
+    the activation is computed in registers and staged once through LDS for
+    the MXFP4 quantization. Sorting (and GEMM2) keep BM. Only for the A4W4
+    FP4-output 128x256x256 cached pipeline with separated gate/up and no bias;
+    the interleaved and bias variants of a name compile without it."""
     try:
         _assert_supported(
             D_HIDDEN=D_HIDDEN,
@@ -1621,6 +1960,11 @@ def compile_gemm1_a4w4_port(
         )
     except NotImplementedError as exc:
         raise AssertionError(str(exc)) from exc
+    if interleave or enable_bias:
+        m_blocks = 1
+    if m_blocks > 1:
+        num_waves = 8
+    BM_TILE = BM * m_blocks
     KH_TILE = BK if a_dtype == "fp8" else BK // 2
     assert (
         D_HIDDEN % BK == 0
@@ -1636,7 +1980,7 @@ def compile_gemm1_a4w4_port(
     )
     NUM_N_BLOCKS = N_OUT // BN
 
-    epi_splits = default_epi_splits(BM, BN, k_wave, num_waves)
+    epi_splits = default_epi_splits(BM_TILE, BN, k_wave, num_waves)
     assert (
         epi_splits >= 1 and (epi_splits & (epi_splits - 1)) == 0
     ), f"epi_splits must be a power of two, got {epi_splits}"
@@ -1645,19 +1989,29 @@ def compile_gemm1_a4w4_port(
             BN == 256 and num_waves == 4 and k_wave == 1
         ), "epi_splits > 1 requires BN256 / 4 waves / k_wave 1"
         assert (
-            kmchunks_for(BM) % epi_splits == 0
-        ), f"epi_splits={epi_splits} does not divide BM={BM} evenly"
+            kmchunks_for(BM_TILE) % epi_splits == 0
+        ), f"epi_splits={epi_splits} does not divide BM={BM_TILE} evenly"
 
     k_stages = default_k_stages(
-        BM, BN, KH_TILE, K_TILES_TOTAL, N_OUT, k_wave, epi_splits
+        BM_TILE, BN, KH_TILE, K_TILES_TOTAL, N_OUT, k_wave, epi_splits
     )
     assert (
         1 <= k_stages <= K_TILES_TOTAL // k_wave
     ), f"k_stages must be in [1, {K_TILES_TOTAL // k_wave}], got {k_stages}"
 
     _, _, _, lds_bytes = _bm_constants(
-        BM, BN, KH_TILE, K_TILES_TOTAL, k_wave, epi_splits, k_stages
+        BM_TILE, BN, KH_TILE, K_TILES_TOTAL, k_wave, epi_splits, k_stages
     )
+    if m_blocks > 1 and num_waves == 8:
+        # No accumulator staging: the K loop's A ring and scales, then the
+        # one-pass activation staging (fp32, BN/2 outputs per row, padded).
+        kAStages_, kSubBlocks_, _, _ = _bm_constants(
+            BM_TILE, BN, KH_TILE, K_TILES_TOTAL, k_wave, epi_splits, k_stages
+        )
+        lds_bytes = max(
+            k_wave * kAStages_ * BM_TILE * KH_TILE + kSubBlocks_ * K_TILES_TOTAL * 256,
+            BM_TILE * (BN // 2 + ACC_LDS_PAD_DW) * 4,
+        )
 
     variant_tag = "iq" if inline_quant else ("nt" if use_nt else "cached")
     # Preserve inline NT symbols while distinguishing cached B-weight loads.
@@ -1690,16 +2044,31 @@ def compile_gemm1_a4w4_port(
         name_suffix += f"_xcd{xcd_swizzle}"
     if num_waves == 2:
         name_suffix += "_w2"
+    elif num_waves == 8:
+        name_suffix += "_w8"
     if k_wave > 1:
         name_suffix += f"_kw{k_wave}"
     if epi_splits > 1:
         name_suffix += f"_es{epi_splits}"
+    if m_blocks > 1:
+        name_suffix += f"_mb{m_blocks}"
 
     block_threads = num_waves * k_wave * 64
+    num_cu = 0
+    if m_blocks > 1:
+        from aiter.jit.utils.chip_info import get_cu_num
+
+        num_cu = get_cu_num()
+
+    # m_blocks > 1 appends the leader-tile list (and its scan scratch) past the
+    # tile's LDS, so it survives every tile of the persistent loop.
+    list_off = 0
+    tile_off = MB_LIST_BYTES if m_blocks > 1 else 0
+    lds_total = lds_bytes + tile_off
 
     @fx.struct
     class SharedStorage:
-        raw: fx.Array[fx.Uint8, lds_bytes, 16]
+        raw: fx.Array[fx.Uint8, lds_total, 16]
 
     @flyc.kernel(
         name=f"gemm1_a4w4_port_{name_suffix}",
@@ -1749,13 +2118,9 @@ def compile_gemm1_a4w4_port(
             n_block = wig // group_size_m
             return m_block * fx.Int32(NUM_N_BLOCKS) + n_block
 
-        if bx_i32 < bound:
-            if const_expr(xcd_swizzle > 0):
-                tile = _xcd(bx_i32)
-            else:
-                tile = bx_i32
+        def _call_body(tile, has_pair):
             _gemm1_body(
-                lds_raw_ptr,
+                fx.add_offset(lds_raw_ptr, tile_off) if tile_off else lds_raw_ptr,
                 arg_aq,
                 arg_ascale,
                 arg_bq,
@@ -1773,7 +2138,7 @@ def compile_gemm1_a4w4_port(
                 use_nt,
                 i32_ntok,
                 total_m_blocks,
-                BM=BM,
+                BM=BM_TILE,
                 BN=BN,
                 BK=BK,
                 inline_quant=inline_quant,
@@ -1794,7 +2159,129 @@ def compile_gemm1_a4w4_port(
                 k_wave=k_wave,
                 epi_splits=epi_splits,
                 k_stages=k_stages,
+                m_blocks=m_blocks,
+                i32_has_pair=has_pair,
             )
+
+        if const_expr(m_blocks > 1):
+            # Persistent: at most NUM_CU workgroups (one fits a CU). Short-lived
+            # workgroups of non-leading blocks would keep whole CUs idle between
+            # tiles, and striding over all blocks balances poorly (leading blocks
+            # alternate), so each workgroup first lists the leader tiles.
+            def _lds_i32(byte_off, n):
+                view = fx.make_view(
+                    fx.recast_iter(fx.Int32, fx.add_offset(lds_raw_ptr, byte_off)),
+                    fx.make_layout(n, 1),
+                )
+                return fx.logical_divide(view, fx.make_layout(1, 1))
+
+            # The host runs m_blocks == 1 past MB_MAX_BLOCKS sort blocks.
+            nthr = num_waves * 64
+            n_chunks = MB_MAX_BLOCKS // nthr
+            eid_lds = _lds_i32(tile_off, MB_MAX_BLOCKS + 1)
+            list_lds = _lds_i32(list_off, MB_MAX_BLOCKS)
+            cnt_lds = _lds_i32(list_off + MB_MAX_BLOCKS * 4, MB_SCAN_SLOTS)
+            # 1) sorted_expert_ids -> LDS (-1 past the last block).
+            for j in range_constexpr(n_chunks):
+                b = fx.Int32(j * nthr) + tx_i32
+                ok = b < total_m_blocks
+                e_b = fx.Int32(_global_i32_at(arg_eids, ok.select(b, fx.Int32(0))))
+                _scalar_store(eid_lds, b, ok.select(e_b, fx.Int32(-1)), fx.Int32)
+            if tx_i32 == fx.Int32(0):
+                _scalar_store(
+                    eid_lds, fx.Int32(MB_MAX_BLOCKS), fx.Int32(-1), fx.Int32
+                )
+            gpu.barrier()
+            # 2) leader / pair flags (_mb_pair's rule), counted per 64 blocks.
+            below = (fx.Int64(1) << fx.Int64(lane)) - fx.Int64(1)
+            flags = []
+            for j in range_constexpr(n_chunks):
+                b = fx.Int32(j * nthr) + tx_i32
+                e_b = fx.Int32(_global_i32_load(eid_lds, b))
+                k = fx.Int32(0)
+                run = None
+                for d in range_constexpr(1, MB_LOOKBACK + 1):
+                    prev = (b >= fx.Int32(d)).select(b - fx.Int32(d), fx.Int32(0))
+                    same = (b >= fx.Int32(d)) & (
+                        fx.Int32(_global_i32_load(eid_lds, prev)) == e_b
+                    )
+                    run = same if run is None else (run & same)
+                    k = k + run.select(fx.Int32(1), fx.Int32(0))
+                lead = (b < total_m_blocks) & (
+                    (k == fx.Int32(MB_LOOKBACK)) | ((k & fx.Int32(1)) == fx.Int32(0))
+                )
+                pair = (
+                    (k != fx.Int32(MB_LOOKBACK))
+                    & ((b + fx.Int32(1)) < total_m_blocks)
+                    & (fx.Int32(_global_i32_load(eid_lds, b + fx.Int32(1))) == e_b)
+                )
+                mask = fx.Int64(rocdl.ballot(T.i64, lead))
+                if lane == fx.Int32(0):
+                    _scalar_store(
+                        cnt_lds,
+                        fx.Int32(j * num_waves) + wave,
+                        fx.Int32(fx.math.ctpop(mask).to(fx.Int32)),
+                        fx.Int32,
+                    )
+                flags.append((b, lead, pair, mask))
+            gpu.barrier()
+            # 3) exclusive scan of the counts (slot = lane), then the list.
+            incl = fx.Int32(_global_i32_load(cnt_lds, lane))
+            for d in (1, 2, 4, 8, 16, 32):
+                up = fx.Int32(
+                    rocdl.ds_bpermute(
+                        T.i32,
+                        as_ir_value((lane - fx.Int32(d)) * fx.Int32(4)),
+                        as_ir_value(incl),
+                    )
+                )
+                incl = incl + (lane >= fx.Int32(d)).select(up, fx.Int32(0))
+            excl = incl - fx.Int32(_global_i32_load(cnt_lds, lane))
+            n_leaders = fx.Int32(rocdl.readlane(T.i32, incl, fx.Int32(63)))
+            for j in range_constexpr(n_chunks):
+                b, lead, pair, mask = flags[j]
+                base = fx.Int32(
+                    rocdl.readlane(T.i32, excl, fx.Int32(j * num_waves) + wave)
+                )
+                pos = base + fx.Int32(fx.math.ctpop(mask & below).to(fx.Int32))
+                if lead:
+                    _scalar_store(
+                        list_lds,
+                        pos,
+                        b | (pair.select(fx.Int32(1), fx.Int32(0)) << fx.Int32(31)),
+                        fx.Int32,
+                    )
+            gpu.barrier()
+            # Workgroups are dispatched round-robin over the XCDs: XCD x (= bx % 8)
+            # takes the leader tiles x, x + 8, ... and its workgroups stride over
+            # their (tile, N block) items, so the N blocks of a tile share one L2
+            # for the tile's A rows.
+            xcd = bx_i32 % fx.Int32(MB_NXCD)
+            grid_x = fx.Int32(gpu.grid_dim.x)
+            wg_in_xcd = bx_i32 // fx.Int32(MB_NXCD)
+            wgs_in_xcd = (grid_x - xcd + fx.Int32(MB_NXCD - 1)) // fx.Int32(MB_NXCD)
+            tiles_in_xcd = (n_leaders - xcd + fx.Int32(MB_NXCD - 1)) // fx.Int32(
+                MB_NXCD
+            )
+            n_items = tiles_in_xcd * fx.Int32(NUM_N_BLOCKS)
+            for iv in range(wg_in_xcd, n_items, wgs_in_xcd):
+                it = fx.Int32(iv)
+                li = xcd + (it // fx.Int32(NUM_N_BLOCKS)) * fx.Int32(MB_NXCD)
+                ent = fx.Int32(_global_i32_load(list_lds, li))
+                blk = ent & fx.Int32(0x7FFFFFFF)
+                has_pair = fx.Int32(fx.Uint32(ent) >> fx.Uint32(31))
+                _call_body(
+                    blk * fx.Int32(NUM_N_BLOCKS) + it % fx.Int32(NUM_N_BLOCKS),
+                    has_pair,
+                )
+                # The next tile's A DMA reuses the LDS the epilogue read.
+                gpu.barrier()
+        elif bx_i32 < bound:
+            if const_expr(xcd_swizzle > 0):
+                tile = _xcd(bx_i32)
+            else:
+                tile = bx_i32
+            _call_body(tile, None)
 
     @flyc.jit
     def launch_gemm1(
@@ -1814,7 +2301,11 @@ def compile_gemm1_a4w4_port(
         arg_bias: fx.Int64,
         stream: fx.Stream,
     ):
-        grid_x = fx.Int64(i32_grid)
+        if const_expr(m_blocks > 1):
+            # One persistent workgroup per CU (the multi-block tile's LDS fits one).
+            grid_x = fx.Int64(fx.min(i32_grid, fx.Int32(num_cu)))
+        else:
+            grid_x = fx.Int64(i32_grid)
         gemm1_kernel(
             arg_aq,
             arg_ascale,

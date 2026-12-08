@@ -3058,6 +3058,7 @@ def _mxfp4_a4w4_stage1(
     k_wave=1,
     prefetch_hidden=False,
     prequantized=False,
+    m_blocks=1,
 ):
     if a_dtype == "fp8" and not inline_quant:
         if a_scale is None:
@@ -3178,6 +3179,7 @@ def _mxfp4_a4w4_stage1(
         bias=bias1,
         num_waves=num_waves,
         k_wave=k_wave,
+        m_blocks=m_blocks,
     )
     return inter_sorted_quant, inter_sorted_shuffled_scale
 
@@ -3429,6 +3431,7 @@ def _mxfp4_a4w4_stage1_fw(
         k_wave=p1.get("k_wave", 1),
         prefetch_hidden=p1.get("prefetch_hidden", False),
         prequantized=prequantized,
+        m_blocks=p1.get("m_blocks", 1),
     )
     return inter_sorted_quant, inter_sorted_scale
 
@@ -4015,6 +4018,7 @@ def _mxmoe_opus_cfg_unsupported(
             num_waves=p1["num_waves"],
             k_wave=p1["k_wave"],
             native_scale_layout=False,
+            m_blocks=p1["m_blocks"],
         )
     except NotImplementedError as exc:
         return str(exc)

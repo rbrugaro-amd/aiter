@@ -35,6 +35,7 @@ def _get_compiled_mxfp4_gemm1_port(
     native_scale_layout=False,
     num_waves=4,
     k_wave=1,
+    m_blocks=1,
 ):
     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
 
@@ -60,6 +61,7 @@ def _get_compiled_mxfp4_gemm1_port(
         native_scale_layout=native_scale_layout,
         num_waves=num_waves,
         k_wave=k_wave,
+        m_blocks=m_blocks,
     )
 
 
@@ -82,6 +84,7 @@ def _assert_supported(
     num_waves=4,
     native_scale_layout=False,
     k_wave=1,
+    m_blocks=1,
 ):
     if a_dtype not in MXFP4_G1_VARIANTS:
         raise NotImplementedError(
@@ -195,6 +198,25 @@ def _assert_supported(
         raise NotImplementedError(
             "flydsl mxfp4 GEMM1 cached inline quantization requires FP8 output"
         )
+    if m_blocks not in (1, 2):
+        raise NotImplementedError(
+            f"flydsl mxfp4 GEMM1 requires m_blocks in (1, 2), got {m_blocks}"
+        )
+    if m_blocks > 1 and not (
+        a_dtype == "fp4"
+        and out_dtype == "fp4"
+        and BM == 128
+        and BN == 256
+        and not use_nt
+        and not inline_quant
+        and num_waves == 4
+        and k_wave == 1
+        and not native_scale_layout
+    ):
+        raise NotImplementedError(
+            "flydsl mxfp4 GEMM1 _mb2 requires the A4W4 FP4-output "
+            "128x256x256 cached 4-wave pipeline"
+        )
 
 
 def flydsl_mxfp4_gemm1(
@@ -234,6 +256,7 @@ def flydsl_mxfp4_gemm1(
     stream=None,
     num_waves=4,
     k_wave=1,
+    m_blocks=1,
 ):
     """Launch GEMM1; v2 output keeps payload rows in expert-sorted order."""
     _assert_supported(
@@ -254,8 +277,16 @@ def flydsl_mxfp4_gemm1(
         num_waves=num_waves,
         native_scale_layout=native_scale_layout,
         k_wave=k_wave,
+        m_blocks=m_blocks,
     )
-    from .kernels.mxfp4_gemm1 import gemm1_grid
+    from .kernels.mxfp4_gemm1 import MB_MAX_BLOCKS, gemm1_grid
+
+    if m_blocks > 1:
+        # The multi-block kernel lists its tiles in LDS for up to MB_MAX_BLOCKS
+        # sort blocks; larger launches use the single-block kernel (same sorting).
+        max_m_blocks = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
+        if max_m_blocks // ((2 * D_INTER) // BN) > MB_MAX_BLOCKS:
+            m_blocks = 1
 
     if hidden_row_stride_bytes is None:
         hidden_row_stride_bytes = hidden_states.stride(0) * hidden_states.element_size()
@@ -282,6 +313,7 @@ def flydsl_mxfp4_gemm1(
         native_scale_layout,
         num_waves,
         k_wave,
+        m_blocks,
     )
     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
     _moe_kernels._run_compiled(

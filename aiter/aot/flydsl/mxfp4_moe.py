@@ -100,6 +100,7 @@ def _job_key(job: dict) -> tuple:
             job["native_scale_layout"],
             job["num_waves"],
             job["k_wave"],
+            job["m_blocks"],
         )
     return (
         2,
@@ -254,6 +255,7 @@ def parse_csv(
                                 ),
                                 "num_waves": p1.get("num_waves", 4),
                                 "k_wave": p1.get("k_wave", 1),
+                                "m_blocks": p1.get("m_blocks", 1),
                             }
                         )
 
@@ -421,6 +423,7 @@ def _compile_stage1(job):
         native_scale_layout=job["native_scale_layout"],
         num_waves=job["num_waves"],
         k_wave=job["k_wave"],
+        m_blocks=job["m_blocks"],
         stream=0,
     )
 

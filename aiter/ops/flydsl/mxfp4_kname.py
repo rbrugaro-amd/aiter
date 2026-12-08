@@ -8,6 +8,8 @@ _MXMOE_NUMERIC_TOKENS = {
     "SK": "kSplitK",
     "KW": "k_wave",
     "XCD": "xcd_swizzle",
+    # GEMM1: one workgroup tile covers this many sort blocks of one expert.
+    "MB": "m_blocks",
 }
 _MXMOE_G1_FLAG_TOKENS = {
     "NT",
@@ -124,6 +126,7 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
         "act": act,
         "num_waves": 2 if "W2" in flags else 4,
         "k_wave": nums.get("k_wave", 1),
+        "m_blocks": nums.get("m_blocks", 1),
     }
 
 
