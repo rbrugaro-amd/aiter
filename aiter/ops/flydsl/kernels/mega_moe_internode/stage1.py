@@ -112,6 +112,7 @@ def _compile_stage1(
     gda_peer_stride: int = 1,
     gda_peer_lane: int = 0,
     gda_physical_width: int = 0,
+    skip_empty: bool = False,
 ):
     """Compile one EP16 Stage-1 persistent-kernel shape specialization.
 
@@ -155,6 +156,10 @@ def _compile_stage1(
     fan2_shards = 16 if split_local else 0
     extra_consumers = split_local
     static_g0 = not split_local
+    # skip_empty (unsplit only): an expert with no routes keeps its static group
+    # but the group is neither queued for GMM1 nor part of Stage2's sorted view,
+    # so a small decode step streams only the weights of experts it hits.
+    skip_empty = bool(skip_empty) and static_g0
     # Unsplit groups publish row counts only after their batch stores retire.
     # Reservation completion fixes the final row counts before consumers pad tails.
     # Metadata/payload writes use system write-through, so publication needs no
@@ -457,6 +462,7 @@ def _compile_stage1(
         + (f"_tg{G}" if G != 1 else "")
         + (f"_fos{fanout_ctas_per_dest}" if fanout_ctas_per_dest != 1 else "")
         + ("_slg" if split_local else "_nsl")
+        + ("_se" if skip_empty else "")
         + f"_w{WAVES}"
         + ("_gr_sg" if group_ready else "")
         + ("_f2d" if F2_DYN else "")
@@ -1079,7 +1085,10 @@ def _compile_stage1(
                     )
                     pd_k = pd_c // fx.Int32(GROUP_ROWS)
                     pd_r = pd_c - pd_k * fx.Int32(GROUP_ROWS)
-                    if (pd_r != fx.Int32(0)) | (pd_c == fx.Int32(0)):
+                    pd_need = pd_r != fx.Int32(0)
+                    if const_expr(not skip_empty):
+                        pd_need = pd_need | (pd_c == fx.Int32(0))
+                    if pd_need:
                         pd_ph = pd_e * fx.Int32(G)
                         if pd_k != fx.Int32(0):
                             pd_mi = pd_e * fx.Int32(
@@ -1117,6 +1126,14 @@ def _compile_stage1(
                 n = ((n + fx.Int32(G - 1)) // fx.Int32(G)) * fx.Int32(G)
             if const_expr(static_g0):
                 n = (n < fx.Int32(G)).select(fx.Int32(G), n)
+            return n
+
+        def _sorted_tiles_for(count):
+            """Tiles an expert contributes to the sealed (sorted) view: none for an
+            empty expert under skip_empty, else its allocated tiles."""
+            n = _alloc_tiles_for(count)
+            if const_expr(skip_empty):
+                n = (count == fx.Int32(0)).select(fx.Int32(0), n)
             return n
 
         def _claim_tile_group(dest, map_index, local_expert, map_ready):
@@ -1608,7 +1625,7 @@ def _compile_stage1(
                 count = buffer_ops.buffer_load(
                     expert_count, pe + fx.Int32(EO), vec_width=1, dtype=T.i32
                 )
-                alloc_tiles = _alloc_tiles_for(count)
+                alloc_tiles = _sorted_tiles_for(count)
                 first_pad_tile = count // fx.Int32(BM)
                 tile_map_res = buffer_ops.create_buffer_resource_from_addr(
                     local_addr("expert_tile_map")
@@ -1741,7 +1758,7 @@ def _compile_stage1(
                         c = buffer_ops.buffer_load(
                             counts_res, fx.Int32(so + e), vec_width=1, dtype=T.i32
                         )
-                        n = _alloc_tiles_for(c)
+                        n = _sorted_tiles_for(c)
                         my_base = my_base + (fx.Int32(e) < pe).select(n, fx.Int32(0))
                         all_tiles = all_tiles + n
                 # Sum ceil(ceil(count/BM)/G)*G over all segments must equal tile_alloc.
@@ -1764,7 +1781,7 @@ def _compile_stage1(
                 for si in range_constexpr(len(segs)):
                     so = segs[si]
                     map0 = (pe + fx.Int32(so)) * fx.Int32(max_tiles_per_expert)
-                    my_tiles = _alloc_tiles_for(
+                    my_tiles = _sorted_tiles_for(
                         buffer_ops.buffer_load(
                             counts_res, pe + fx.Int32(so), vec_width=1, dtype=T.i32
                         )
@@ -2232,6 +2249,27 @@ def _compile_stage1(
                     vec_width=1,
                     dtype=T.i32,
                 )
+                if const_expr(skip_empty):
+                    se_counts = buffer_ops.create_buffer_resource_from_addr(
+                        local_addr("expert_count")
+                    )
+                    for se_e in range_constexpr(LOCAL_EXPERTS):
+                        se_c = buffer_ops.buffer_load(
+                            se_counts, fx.Int32(se_e), vec_width=1, dtype=T.i32
+                        )
+                        tiles = tiles - (se_c == fx.Int32(0)).select(
+                            fx.Int32(G), fx.Int32(0)
+                        )
+                    # Claims are complete (all comm_eos acquired): the allocator word
+                    # now carries the queued-group bound the GMM1 consumers read
+                    # after h1_queue_eos.
+                    buffer_ops.buffer_store(
+                        tiles,
+                        buffer_ops.create_buffer_resource_from_addr(
+                            local_addr("tile_alloc")
+                        ),
+                        fx.Int32(0),
+                    )
                 fx.ptr_store(Vec.from_elements([tiles], fx.Int32), finish_scratch)
             gpu.barrier()
             tiles = Vec(fx.make_view(finish_scratch, fx.make_layout(1, 1)).load())[0]
