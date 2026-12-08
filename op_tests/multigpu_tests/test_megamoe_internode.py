@@ -248,6 +248,11 @@ def parse_args(argv=None):
         help="fused: build the operator with live_rail_rows=False (A/B)",
     )
     p.add_argument(
+        "--no-defer-reap",
+        action="store_true",
+        help="fused: build the operator with defer_return_reap=False (A/B)",
+    )
+    p.add_argument(
         "--input-rows",
         type=int,
         help="live rows per rank below the capacity (TPR), as in a decode step",
@@ -1930,6 +1935,7 @@ class Runner:
                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
                 skip_empty_experts=not args.no_skip_empty,
                 live_rail_rows=not args.no_live_rail,
+                defer_return_reap=not args.no_defer_reap,
             )
             need = MegaMoEInternode.required_vmm_bytes(
                 **vmm_args, max_tok_per_rank=shape.tokens
