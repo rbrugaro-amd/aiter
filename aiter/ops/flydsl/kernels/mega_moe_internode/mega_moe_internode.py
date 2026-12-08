@@ -287,6 +287,10 @@ class MegaMoEInternode:
       full capacity. Each rank posts its live records and their count, and
       the combine runs over max(own, rail peer's) live rows; the output's
       capacity rows past that are written as zeros.
+    * ``defer_return_reap`` (default True; two nodes): Stage2's QP owners
+      drain the previous forward's rail-return completion instead of this
+      one's, so the kernel ends without one more rail round trip. The
+      return data and ready words are posted and rung exactly as before.
 
     ``topk_ids`` entries must lie in ``[-1, experts)``; ``-1`` marks an
     unused slot.  Other values are not checked and their routes are dropped.
@@ -317,7 +321,7 @@ class MegaMoEInternode:
         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
         gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True,
-        live_rail_rows: bool = True):
+        live_rail_rows: bool = True, defer_return_reap: bool = True):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -356,6 +360,7 @@ class MegaMoEInternode:
         self.mtpr = int(max_tok_per_rank)
         self.skip_empty_experts = bool(skip_empty_experts)
         self.live_rail_rows = bool(live_rail_rows)
+        self.defer_return_reap = bool(defer_return_reap)
         self.swiglu_limit = float(swiglu_limit)
         self.activation = str(activation)
         self.act = self.activation
@@ -918,6 +923,7 @@ class MegaMoEInternode:
         s2_waves = self._s2_waves
         self._k1_compile["waves"] = s2_waves
         self._k2_compile["threads"] = 64 * s2_waves
+        self._k2_compile["defer_reap"] = self.defer_return_reap
         # Token-ready rail for the rail-bound low-topk SDMA path. High topk
         # stays on the established local critical path.
         token_ready = (STAGE2_TOKEN_READY
