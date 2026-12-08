@@ -113,6 +113,7 @@ def _compile_stage1(
     gda_peer_lane: int = 0,
     gda_physical_width: int = 0,
     skip_empty: bool = False,
+    live_rail: bool = False,
 ):
     """Compile one EP16 Stage-1 persistent-kernel shape specialization.
 
@@ -295,6 +296,16 @@ def _compile_stage1(
     from .quant import rail_record_layout as _rail_record_layout
 
     REC_BYTES, REC_Q, REC_S, REC_I, REC_W = _rail_record_layout(HIDDEN, TOPK, A_DTYPE)
+    # live_rail: record 0 carries the sender's live row count in the dword after
+    # its weights (rail_record_layout pads every record to 256 bytes).
+    REC_HDR = REC_W + TOPK * 4
+    live_rail = (
+        bool(live_rail)
+        and WORLD // GPUS_PER_NODE == 2
+        and not buffer_regions
+        and not split_local
+        and REC_HDR + 4 <= REC_BYTES
+    )
     # Each poster borrows the first fanout shard of a nonzero destination.
     # A fourth poster on a four-GPU node would steal dest0's first token
     # shard as well as T0's reserved shard, leaving those tokens unprocessed.
@@ -463,6 +474,7 @@ def _compile_stage1(
         + (f"_fos{fanout_ctas_per_dest}" if fanout_ctas_per_dest != 1 else "")
         + ("_slg" if split_local else "_nsl")
         + ("_se" if skip_empty else "")
+        + ("_lr" if live_rail else "")
         + f"_w{WAVES}"
         + ("_gr_sg" if group_ready else "")
         + ("_f2d" if F2_DYN else "")
@@ -495,6 +507,7 @@ def _compile_stage1(
         w1scale: fx.Int64,
         ntokens: fx.Int32,
         lds_raw=None,
+        live_tokens=None,
     ):
         # Single fused kernel (group_ready, caller's LDS): Stage1 hands generation to Stage2.
         gen_lds = group_ready and lds_raw is not None
@@ -652,6 +665,12 @@ def _compile_stage1(
                     src_base = region_window_address(
                         arena_ptr, region_indices[1, "dispatch_staging"], fx.Int64(0)
                     )[1]
+                if const_expr(live_rail):
+                    if (post_qp == fx.Int32(0)) & (lane == fx.Int32(0)):
+                        comm.store_i32_global_system_relaxed(
+                            persistent_addr("dispatch_staging") + fx.Int64(REC_HDR),
+                            fx.Int32(live_tokens),
+                        )
                 comm.fence_system_release()
                 if lane == fx.Int32(0):
                     for cchunk in range(
@@ -666,8 +685,14 @@ def _compile_stage1(
                 rows = fx.Int32((MAX_TOKENS + RAIL_QPS - 1) // RAIL_QPS)
                 r0 = post_qp * rows
                 left = ntokens - r0
+                if const_expr(live_rail):
+                    left = fx.Int32(live_tokens) - r0
                 left = (left > fx.Int32(0)).select(left, fx.Int32(0))
                 nr = (left < rows).select(left, rows)
+                if const_expr(live_rail):
+                    nr = ((post_qp == fx.Int32(0)) & (nr == fx.Int32(0))).select(
+                        fx.Int32(1), nr
+                    )
                 if nr > fx.Int32(0):
                     _rail.put(
                         dev_comm,
@@ -905,8 +930,17 @@ def _compile_stage1(
                 )
                 # agent: the 256-thread CCO CTA parses all remote tokens with a strided loop.
                 # Capacities above THREADS must process more than the first 256 records.
+                cco_n = ntokens
+                if const_expr(live_rail):
+                    cco_n = fx.Int32(
+                        comm.load_i32_global_system_relaxed(
+                            peer_local_addr("remote_dispatch_rx", remote_node)
+                            + fx.Int64(REC_HDR)
+                        )
+                    )
                 for token in range(tx, ntokens, fx.Int32(THREADS)):
                     remote_slot_mask = fx.Int32(0)
+                    cco_live = token < cco_n
                     # Token IDs vary by lane, but descriptors must be scalar. Per-token descriptors
                     # generate readfirstlane waterfall loops (up to 64 iterations per load).
                     # Use one RX descriptor with lane-specific offsets.
@@ -920,7 +954,11 @@ def _compile_stage1(
                             vec_width=1,
                             dtype=T.i32,
                         )
-                        valid = (expert >= fx.Int32(0)) & (expert < fx.Int32(EXPERTS))
+                        valid = (
+                            cco_live
+                            & (expert >= fx.Int32(0))
+                            & (expert < fx.Int32(EXPERTS))
+                        )
                         owner = valid.select(
                             expert // fx.Int32(LOCAL_EXPERTS),
                             fx.Int32(0),
@@ -1229,7 +1267,9 @@ def _compile_stage1(
             remote=False,
             resv_last=None,
             resv_n=None,
+            n_live=None,
         ):
+            n_live = ntokens if n_live is None else n_live
             # rs describes REC_BYTES-byte AoS records; batch token IDs are tok0+r*tstride.
             # In split_local, remote=True uses expert_count/map's [LE,2LE) half, counting
             # and grouping separately from local rows while sharing the same tile_alloc.
@@ -1246,7 +1286,7 @@ def _compile_stage1(
             r = tx // fx.Int32(TOPK)
             slot = tx % fx.Int32(TOPK)
             tok = tok0 + r * tstride
-            live = tok < ntokens
+            live = tok < n_live
             if const_expr(_GB_LANES < THREADS):
                 # Extra threads with r == _GB_NB point into the next batch and must be invalidated.
                 live = live & (tx < fx.Int32(_GB_LANES))
@@ -1405,7 +1445,7 @@ def _compile_stage1(
                 for rr in range_constexpr(_GB_NB // WAVES):
                     prec = wave + fx.Int32(rr * WAVES)
                     ptok = tok0 + prec * tstride
-                    ptok_c = (ptok < ntokens).select(ptok, fx.Int32(0))
+                    ptok_c = (ptok < n_live).select(ptok, fx.Int32(0))
                     q0 = ptok_c * fx.Int32(REC_BYTES // 4) + fx.Int32(REC_Q // 4)
                     vals = []
                     for it in range_constexpr(_GB_IT):
@@ -2061,6 +2101,23 @@ def _compile_stage1(
                             generation,
                         )
                     _cta_acquire()
+                    f2_live = None
+                    if const_expr(live_rail):
+                        f2_live = fx.Int32(
+                            rocdl.readfirstlane(
+                                T.i32,
+                                fx.Int32(
+                                    comm.load_i32_global_system_relaxed(
+                                        peer_local_addr("remote_dispatch_rx", remote_node)
+                                        + fx.Int64(REC_HDR)
+                                    )
+                                ).ir_value(),
+                            )
+                        )
+                        f2_live = (f2_live < fx.Int32(MAX_TOKENS)).select(
+                            f2_live, fx.Int32(MAX_TOKENS)
+                        )
+                        f2_end = f2_live
                     for token in range(
                         fan_wshard, f2_end, f2_stride * fx.Int32(_GB_NB)
                     ):
@@ -2081,6 +2138,7 @@ def _compile_stage1(
                                 else None
                             ),
                             resv_n=fan_stride,
+                            n_live=f2_live,
                         )
                     if const_expr(  # noqa: SIM102
                         tile_ready and remote_node == RECV_ORDER[-1]
@@ -2564,6 +2622,12 @@ def _compile_stage1(
         )
 
     launch_stage1.kernel_name = kernel_name
+    launch_stage1.live_rail = live_rail
+    # Byte offset (parity 0) and parity stride of the rail peer's record-0 count.
+    launch_stage1.rx_count_off = off("remote_dispatch_rx") + REC_HDR
+    launch_stage1.rx_count_plane = plane("remote_dispatch_rx")
+    launch_stage1.max_tokens = MAX_TOKENS
+    launch_stage1.hidden = HIDDEN
     launch_stage1.body = s1_body
     launch_stage1.lds_bytes = int(lds_alloc_bytes)
     launch_stage1.threads = THREADS

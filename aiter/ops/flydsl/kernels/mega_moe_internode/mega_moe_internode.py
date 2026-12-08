@@ -286,6 +286,11 @@ class MegaMoEInternode:
       neither computed by GMM1 nor visited by GEMM2, so a decode-size call
       streams only the weights of the experts it hits. False restores the
       fully padded group every local expert used to run.
+    * ``live_rail_rows`` (default True; two nodes, capacity <= 1024, unsplit
+      path): the rail carries only the live rows of a call instead of the
+      full capacity. Each rank posts its live records and their count, and
+      the combine runs over max(own, rail peer's) live rows; the output's
+      capacity rows past that are written as zeros.
 
     ``topk_ids`` entries must lie in ``[-1, experts)``; ``-1`` marks an
     unused slot.  Other values are not checked and their routes are dropped.
@@ -315,7 +320,8 @@ class MegaMoEInternode:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True):
+        gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True,
+        live_rail_rows: bool = True):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -349,6 +355,7 @@ class MegaMoEInternode:
         self.topk = int(topk)
         self.mtpr = int(max_tok_per_rank)
         self.skip_empty_experts = bool(skip_empty_experts)
+        self.live_rail_rows = bool(live_rail_rows)
         self.swiglu_limit = float(swiglu_limit)
         self.activation = str(activation)
         self.act = self.activation
@@ -443,6 +450,7 @@ class MegaMoEInternode:
                 fanout_ctas_per_dest=int(self._s1_tile["fanout_ctas_per_dest"]),
                 split_local=bool(self._s1_tile["split_local"]),
                 skip_empty=self.skip_empty_experts,
+                live_rail=self.live_rail_rows,
                 activation=self.activation,
                 swiglu_limit=(self.swiglu_limit or None),
                 situ_beta=self.situ_beta,
@@ -1088,7 +1096,7 @@ class MegaMoEInternode:
             self._compile_launcher(name, args)
         else:
             compiled(*args)
-        out = self._run(wts, topk_ids, launch_stream, slice_output)
+        out = self._run(wts, topk_ids, launch_stream, slice_output, tokens)
         return out[:tokens] if slice_output and tokens != self.mtpr else out
 
     def forward_prequant(self, x_q, scales, wts, topk_ids, *, stream=None, slice_output=True,
@@ -1119,7 +1127,7 @@ class MegaMoEInternode:
                 self._rec_scale[tokens:].fill_(127)
                 self._rec_ids[tokens:].fill_(-1)
                 self._rec_weights[tokens:].zero_()
-        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output)
+        out = self._run(wts, topk_ids, self._fx_stream(stream), slice_output, tokens)
         return out[:tokens] if slice_output and tokens != self.mtpr else out
 
     forward_bf16 = forward
@@ -1186,7 +1194,7 @@ class MegaMoEInternode:
                 for weight in weights:
                     weight.record_stream(stream)
 
-    def _run(self, wts, topk_ids, stream, slice_output):
+    def _run(self, wts, topk_ids, stream, slice_output, tokens=None):
         torch_stream = self._torch_stream(stream)
         self._record_weight_usage(torch_stream)
         runtime = self._runtime
@@ -1208,7 +1216,12 @@ class MegaMoEInternode:
             p["arg_arrival_count"], p["arg_generation"],
             p["arg_a_tile_map"], p["local_rank"],
         )
-        output_args = (self._output.data_ptr(), self._k2_scratch.data_ptr(), self.mtpr)
+        # live_rail: Stage2's token count is this rank's live rows (the kernel raises
+        # it to the rail peer's); otherwise the full capacity.
+        s2_rows = self.mtpr
+        if self._stage1.live_rail and tokens is not None:
+            s2_rows = int(tokens)
+        output_args = (self._output.data_ptr(), self._k2_scratch.data_ptr(), s2_rows)
         extra_args = (
             *(p.get(k, 0) for k in ("arg_expert_count", "arg_sd_send", "arg_sd_tb",
                                   "arg_sd_plan", "arg_sd_cdone", "arg_tr_mcnt", "arg_tr_sdprog")),
