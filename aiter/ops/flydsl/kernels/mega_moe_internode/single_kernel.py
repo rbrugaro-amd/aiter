@@ -23,6 +23,8 @@ from flydsl.expr.typing import T
 from flydsl.expr.typing import Vector as Vec
 
 from .. import communication_ops_utils as comm
+from aiter.ops.flydsl.kernels import buffer_ops
+
 from . import communication as comm2
 from .buffer_addressing import region_local_address
 from .stage2 import SK_POLL  # ready-word poll back-off (s_sleep units)
@@ -53,6 +55,12 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
             "the single kernel needs Stage1 compiled with group_ready=True"
         )
     xcd_inv_off = int(stage1_launch.xcd_inv_off)
+    live_rail = bool(getattr(stage1_launch, "live_rail", False))
+    if live_rail:
+        rx_count_off = int(stage1_launch.rx_count_off)
+        rx_count_plane = int(stage1_launch.rx_count_plane)
+        max_tokens = int(stage1_launch.max_tokens)
+        row_dwords = int(stage1_launch.hidden) * 2 // 4
     buffer_regions = stage1_launch.buffer_regions
     region_indices = {(stage, name): index for stage, name, index in buffer_regions}
     remote_first = pipeline.remote_first
@@ -69,6 +77,7 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
         + ("_p1q" if remote_first else "")
         + f"_ps{SK_POLL}_xi_epl_rp"
         + (f"_k2c{int(k2_ctas)}" if int(k2_ctas) != 96 else "")
+        + ("_lr" if live_rail else "")
     )
 
     @fx.struct
@@ -90,8 +99,12 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
             arg_sd_plan: fx.Int64, arg_sd_cdone: fx.Int64, arg_tr_mcnt: fx.Int64, arg_tr_sdprog: fx.Int64):
     # fmt: on
         lds = fx.SharedAllocator().allocate(SharedStorage).peek().raw.ptr
-        s1_body(dev_comm, arena_win, arena_ptr, x_q, input_scale, route_weights,
-                topk_ids, w1q, w1scale, ntokens, lds_raw=lds)
+        if const_expr(live_rail):
+            s1_body(dev_comm, arena_win, arena_ptr, x_q, input_scale, route_weights,
+                    topk_ids, w1q, w1scale, ntokens, lds_raw=lds, live_tokens=local_tokens)
+        else:
+            s1_body(dev_comm, arena_win, arena_ptr, x_q, input_scale, route_weights,
+                    topk_ids, w1q, w1scale, ntokens, lds_raw=lds)
         # Stage1 left (generation, EOS passed) in LDS words 0/1. Reloading the
         # global epoch/EOS words here queued behind other traffic.
         gpu.barrier()
@@ -125,15 +138,31 @@ def compile_single_kernel(stage1_launch, k1_kw: dict, k2_kw: dict, k2_ctas: int)
                 comm2.store_i32_global_system_relaxed(xa, fx.Int32(gen))
             comm.invalidate_l1()
         gpu.barrier()
+        # Stage2 token count: live rows of this rank and of its rail peer, the same
+        # on both sides of the rail pair, so the return chunks match.
+        s2_tokens = local_tokens
+        if const_expr(live_rail):
+            peer_rows = fx.Int32(comm2.load_i32_global_system_relaxed(
+                arena_ptr + fx.Int64(rx_count_off) + (gen & fx.Int64(1)) * fx.Int64(rx_count_plane)))
+            peer_rows = fx.Int32(rocdl.readfirstlane(T.i32, peer_rows.ir_value()))
+            peer_rows = (peer_rows < fx.Int32(max_tokens)).select(peer_rows, fx.Int32(max_tokens))
+            s2_tokens = (peer_rows > local_tokens).select(peer_rows, local_tokens)
         pipeline.body(arg_aq, arg_ascale, arg_bq, arg_bscale, arg_eids, arg_cumsum,
                       arg_stids, arg_sweights, arg_trb, arg_p2p_comb_inp, i32_max_m_blocks,
                       i32_inter, i32_hidden, arg_arrival_count, i64_generation, arg_a_tile_map,
                       i32_local_rank, dev_comm, arena_win, arena_ptr, arg_output_bf16,
-                      arg_scratch, local_tokens, arg_expert_count, arg_sd_send, arg_sd_tb,
+                      arg_scratch, s2_tokens, arg_expert_count, arg_sd_send, arg_sd_tb,
                       arg_sd_plan, arg_sd_cdone, arg_tr_mcnt, arg_tr_sdprog,
                       lds_ptr=lds, gen_value=gen,
                       grp_sync=(gsync["sync_off"], gsync["sync_plane"], gsync["tile_group"]),
                       plan_ctx=plan_ctx)
+        if const_expr(live_rail):
+            # Capacity rows past both live counts were not combined: zero them.
+            zf = buffer_ops.create_buffer_resource_from_addr(arg_output_bf16)
+            zt = fx.Int32(gpu.thread_id("x"))
+            for zi in range(s2_tokens * fx.Int32(row_dwords) + fx.Int32(fx.block_idx.x) * fx.Int32(threads) + zt,
+                            fx.Int32(max_tokens * row_dwords), fx.Int32(grid * threads)):
+                buffer_ops.buffer_store(fx.Int32(0), zf, zi)
 
     # fmt: off
     @flyc.jit
