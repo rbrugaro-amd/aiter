@@ -43,6 +43,8 @@ the small-op baseline (quant + MORI dispatch + tuned fused_moe + MORI combine).
   --network dsv4 --tpr-list 512 --paths smallop --timing total
   --network kimi_k3 --tpr-list 128,512 --fixtures permuted --timing none
   --network dsv41_flash --tpr-list 128 --fixtures hot-rank0,zipf-1.0,zipf-1.2
+  --network kimi_k3 --tpr-list 64 --fixtures eplb,random --input-rows 5  (decode step)
+  --network kimi_k3 --tpr-list 64 --input-rows 5 --live-ranks 1,5,15 --paths fused --no-check
 
 Every fixture reports received routes per rank and max/mean load. Zipf draws
 distinct experts per token; hot-rank0 biases rank0's experts by 6.0. The
@@ -53,6 +55,7 @@ expert load on the first half of the ranks, providing a different control.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import gc
 import json
 import logging
@@ -243,6 +246,17 @@ def parse_args(argv=None):
         "disables the kernel-name guard",
     )
     p.add_argument("--seed", type=int, default=123)
+    p.add_argument(
+        "--input-rows",
+        type=int,
+        help="live rows per rank below the capacity (TPR), as in a decode step",
+    )
+    p.add_argument(
+        "--live-ranks",
+        default="",
+        help="comma separated ranks that carry the --input-rows live rows; the "
+        "others pass zero rows (fused path without checks only)",
+    )
     p.add_argument("--out-dir", default="trace_data/internode")
     p.add_argument("--tag", default="run")
     p.add_argument(
@@ -308,6 +322,18 @@ def parse_args(argv=None):
         p.error("need iters >= 1 and 1 <= prof-tail <= prof-replays")
     if args.mori_num_qp < 1:
         p.error("--mori-num-qp must be positive")
+    if args.input_rows is not None and args.input_rows < 0:
+        p.error("--input-rows must be nonnegative")
+    try:
+        args.live_ranks = {int(v) for v in args.live_ranks.split(",") if v}
+    except ValueError:
+        p.error(f"--live-ranks takes comma separated ranks, got {args.live_ranks!r}")
+    if args.live_ranks:
+        if args.input_rows is None:
+            p.error("--live-ranks needs --input-rows")
+        # The MoRI reference and the small-op path cannot run a zero-row rank.
+        if args.check or "smallop" in args.paths:
+            p.error("--live-ranks runs with --paths fused --no-check only")
     if args.mori_kernel == "v2_ll":
         for network in args.networks:
             smallop_quant = args.smallop_quant or NETWORKS[network]["smallop_quant"]
@@ -1768,6 +1794,13 @@ class Runner:
             prepared_weights=self.weights,
         )
         self.check_routes(shape, shared, fixture, cap)
+        if args.input_rows is not None and shared.input_rows is None:
+            # A decode step: fewer live rows than the capacity, on every rank
+            # or only on --live-ranks.
+            rows = min(args.input_rows, tpr)
+            if args.live_ranks and self.rank not in args.live_ranks:
+                rows = 0
+            shared = dataclasses.replace(shared, input_rows=rows)
         rec = {"tpr": tpr, "fixture": fixture}
         valid_ids = shared.topk_ids[shared.topk_ids >= 0].long()
         received = self.torch.bincount(
