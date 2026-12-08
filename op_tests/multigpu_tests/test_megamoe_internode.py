@@ -252,6 +252,11 @@ def parse_args(argv=None):
         help="fused: build the operator with skip_empty_experts=False (A/B)",
     )
     p.add_argument(
+        "--no-live-rail",
+        action="store_true",
+        help="fused: build the operator with live_rail_rows=False (A/B)",
+    )
+    p.add_argument(
         "--input-rows",
         type=int,
         help="live rows per rank below the capacity (TPR), as in a decode step",
@@ -1926,6 +1931,7 @@ class Runner:
                 communicator=self.comm,
                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
                 skip_empty_experts=not args.no_skip_empty,
+                live_rail_rows=not args.no_live_rail,
             )
         reuse_op = getattr(self, "reuse_route_operator", False)
         if reuse_op:
@@ -1953,6 +1959,7 @@ class Runner:
             "mori_config": reference.mori_config if reference is not None else None,
             "stage1_kernel": op.stage1_kernel_name,
             "skip_empty_experts": op.skip_empty_experts,
+            "live_rail_rows": op._stage1.live_rail,
             "stage1_tile": dict(op._s1_tile),
             "stage2_tile": stage2_tile(
                 self.net,
