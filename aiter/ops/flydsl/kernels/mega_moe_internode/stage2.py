@@ -1638,6 +1638,7 @@ def compile_stage2_node_combine(
     recv_overflow_off: int = 0,
     recv_overflow_plane: int = 0,
     forward_status_off: int = 0,
+    defer_reap: bool = False,
 ):
     """Build kernel2's body for a 512-thread (8-wave) CTA.
 
@@ -1795,6 +1796,10 @@ def compile_stage2_node_combine(
     # Phase 1 work split).
     # CRDEF: deferred credits (see the start of k2_body), no Finalization.
     CRDEF = CREDIT_NOWAIT and not sdma
+    # defer_reap (two nodes, no token_ready): Phase 2 waits on the previous
+    # generation's return request (kept in the S_REQ scratch slot, otherwise
+    # unused here) and leaves this one's CQ drain to the next forward.
+    DEFER_REAP = bool(defer_reap) and int(source_nodes) == 2 and not token_ready
     # WRING: chunk workers ring their own puts (see the Phase 1 post). CRDEF
     # reuses the SDMA epoch scratch word (no SDMA) for its credits-posted stamp.
     WRING = not token_ready
@@ -1810,6 +1815,7 @@ def compile_stage2_node_combine(
         + ("_crp" if CRPAR else "")
         + "_rp_pp"
         + ("_crd" if CRDEF else "")
+        + ("_dr" if DEFER_REAP else "")
         + ("_wr" if WRING else "")
         + ("_l1s" if L1S else "")
         + f"_qp{NUM_QP}_c{CHUNK}_w{WAVES}"
@@ -2389,7 +2395,16 @@ def compile_stage2_node_combine(
                         comm.load_i64_global(
                             arg_scratch + fx.Int64(S_REQ * 4 + _peer_index * NUM_QP * 8)
                             + fx.Int64(bx) * fx.Int64(8))).ir_value()))
-                _rail.wait(dev_comm, bx, _rail_req)
+                if const_expr(DEFER_REAP and part == 0):
+                    _req_slot = (arg_scratch + fx.Int64(S_REQ * 4 + _peer_index * NUM_QP * 8)
+                                 + fx.Int64(bx) * fx.Int64(8))
+                    _prev_req = fx.Int64(rocdl.readfirstlane(T.i64, fx.Int64(
+                        comm.load_i64_global_system_relaxed(_req_slot)).ir_value()))
+                    if lane == fx.Int32(0):
+                        comm.store_i64_global_system_relaxed(_req_slot, _rail_req)
+                    _rail.wait(dev_comm, bx, _prev_req)
+                else:
+                    _rail.wait(dev_comm, bx, _rail_req)
                 if lane == fx.Int32(0):
                     comm.store_i32_system(
                         arg_scratch, fx.Int32(S_WQE + _peer_index * NUM_QP) + bx,
