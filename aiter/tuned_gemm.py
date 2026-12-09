@@ -439,6 +439,18 @@ def gemm_a16w16_out(
         raise RuntimeError("gemm_a16w16_out: the result was not written into out=")
 
 
+# Backends whose launchers take A's leading dimension from its row stride, so a
+# K-contiguous A with padded rows (stride(0) > K) needs no copy.
+_READS_ROW_STRIDED_A = frozenset(("torch", "hipblaslt", "triton", "opus"))
+
+
+def _dense_rows(a: Tensor, k: int) -> bool:
+    """Whether 2D ``a`` is laid out as dense ``[M, K]`` rows. Unlike
+    ``is_contiguous`` this also checks a one-row view's row stride, which
+    torch ignores but a raw-pointer kernel reads."""
+    return a.stride(-1) == 1 and a.stride(0) == k
+
+
 def _opus_reads_layout(operand: Tensor, k: int) -> bool:
     """Whether the OPUS launcher accepts this 2D operand: K-contiguous rows
     with an optional padded leading dimension. It raises on any other layout."""
@@ -538,6 +550,15 @@ def _gemm_a16w16(
     libtype = config["libtype"]
     solution_idx = config["solidx"]
     solfunc = solMap[libtype]
+    if libtype not in _READS_ROW_STRIDED_A and not _dense_rows(inp_view, k):
+        # A column slice of a wider activation (a fused projection's output)
+        # reaches here with its parent's row stride. hipBLASLt, Torch, Triton
+        # and OPUS take that as the leading dimension; the other backends index
+        # A as dense [M, K], so they get a dense copy -- made here, for exactly
+        # the rows that need it, rather than by every caller up front.
+        inp_view = torch.empty(
+            (m, k), dtype=inp_view.dtype, device=inp_view.device
+        ).copy_(inp_view)
     out_2d = None if out is None else out.view(-1, n)
     result = solfunc(
         inp_view,
