@@ -825,3 +825,8 @@ M,N,K,bias,dtype,outdtype,scaleAB,bpreshuffle
 1024,163840,7168,False,torch.bfloat16,torch.bfloat16,False,False
 2048,163840,7168,False,torch.bfloat16,torch.bfloat16,False,False
 4096,163840,7168,False,torch.bfloat16,torch.bfloat16,False,False
+16384,12288,128,False,torch.bfloat16,torch.bfloat16,False,False
+4,7168,14336,False,torch.bfloat16,torch.bfloat16,False,False
+4,8192,7168,False,torch.bfloat16,torch.bfloat16,False,False
+8,8192,7168,False,torch.bfloat16,torch.bfloat16,False,False
+4,28672,7168,False,torch.bfloat16,torch.bfloat16,False,False
