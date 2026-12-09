@@ -238,6 +238,11 @@ def parse_args(argv=None):
     )
     p.add_argument("--seed", type=int, default=123)
     p.add_argument(
+        "--no-skip-empty",
+        action="store_true",
+        help="fused: build the operator with skip_empty_experts=False (A/B)",
+    )
+    p.add_argument(
         "--input-rows",
         type=int,
         help="live rows per rank below the capacity (TPR), as in a decode step",
@@ -1918,6 +1923,7 @@ class Runner:
                 comm_quant=args.comm_quant,
                 communicator=self.comm,
                 max_recv_routes_per_rank=args.max_recv_routes_per_rank,
+                skip_empty_experts=not args.no_skip_empty,
             )
             need = MegaMoEInternode.required_vmm_bytes(
                 **vmm_args, max_tok_per_rank=shape.tokens
@@ -1962,6 +1968,7 @@ class Runner:
             "mori_kernel": args.mori_kernel,
             "mori_config": reference.mori_config if reference is not None else None,
             "stage1_kernel": op.stage1_kernel_name,
+            "skip_empty_experts": op.skip_empty_experts,
             "stage1_tile": dict(op._s1_tile),
             "stage2_tile": stage2_tile(
                 self.net,

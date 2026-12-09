@@ -281,6 +281,11 @@ class MegaMoEInternode:
       Above ``max_tok_per_rank`` 1024 the rail regions are packed into MRs of
       at most 1 GiB; a capacity whose single region exceeds that is rejected.
     * ``gpus_per_node``: must be 8.
+    * ``skip_empty_experts`` (default True): on the unsplit Stage1 path
+      (``split_local=0``) an expert that receives no route this forward is
+      neither computed by GMM1 nor visited by GEMM2, so a decode-size call
+      streams only the weights of the experts it hits. False restores the
+      fully padded group every local expert used to run.
 
     ``topk_ids`` entries must lie in ``[-1, experts)``; ``-1`` marks an
     unused slot.  Other values are not checked and their routes are dropped.
@@ -310,7 +315,7 @@ class MegaMoEInternode:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        gpus_per_node: int = GPUS_PER_NODE):
+        gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -343,6 +348,7 @@ class MegaMoEInternode:
         self.epr = self.experts // self.world_size
         self.topk = int(topk)
         self.mtpr = int(max_tok_per_rank)
+        self.skip_empty_experts = bool(skip_empty_experts)
         self.swiglu_limit = float(swiglu_limit)
         self.activation = str(activation)
         self.act = self.activation
@@ -436,6 +442,7 @@ class MegaMoEInternode:
                 stage2_window_offset=self.layout.stage2_offset,
                 fanout_ctas_per_dest=int(self._s1_tile["fanout_ctas_per_dest"]),
                 split_local=bool(self._s1_tile["split_local"]),
+                skip_empty=self.skip_empty_experts,
                 activation=self.activation,
                 swiglu_limit=(self.swiglu_limit or None),
                 situ_beta=self.situ_beta,
