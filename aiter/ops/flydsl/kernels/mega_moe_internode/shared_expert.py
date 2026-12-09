@@ -36,28 +36,260 @@ from flydsl.expr.typing import Vector as Vec
 
 from .. import communication_ops_utils as comm_ops
 from ..kernels_common import ceildiv
-from ..mega_moe.gemm_ring import (
-    _SLOT,
-    _STEP_K,
-    _dma,
-    _dma_view,
-    _lane_ids,
-    _lds_i32,
-    _Ring,
-    _rounds,
-    load_all,
-)
-from ..mega_moe.v41_shared_expert import (
-    _OOB_UNIT8,
-    _f8_atom,
-    _group_code,
-    _mfma8,
-    _quant_words,
-    _scale_byte,
-    _w_loader,
-)
 from ..tensor_shim import buf_base_i64, buf_copy_load, buf_copy_store, ptr_buf_tensor
 from .gemm import _gate_up_batch
+
+# --- Inlined from aiter main (mega_moe/gemm_ring.py, mega_moe/v41_shared_expert.py): backport only. ---
+from flydsl._mlir.dialects import rocdl as rocdl_ops
+from flydsl.expr.typing import Int16
+from flydsl.expr.typing import as_ir_value as _raw
+from ..mxfp4_gemm_common import lds_vec_load
+from ..tensor_shim import buf_copy_atom
+
+
+_STEP_K = 128
+
+
+_SLOT = 1024
+
+
+def _load_w(buf, unit, soff_dw, cm, width=4):
+    frag = fx.make_rmem_tensor(width, fx.Int32)
+    if width == 1:
+        src = fx.slice(fx.logical_divide(buf, fx.make_layout(1, 1)), (None, unit))
+    else:
+        src = fx.slice(buf, (unit, None))
+    fx.copy(
+        buf_copy_atom(4 * width, fx.Int32, cm), src, frag, soffset=fx.Int32(soff_dw)
+    )
+    v = Vec(frag.load())
+    return v[0] if width == 1 else v
+
+
+def _dma_view(addr, nbytes):
+    return fx.logical_divide(
+        ptr_buf_tensor(addr, fx.Int8, num_records_bytes=nbytes), fx.make_layout(1, 1)
+    )
+
+
+def _dma(atom, src, voff, lds_i8, lds_off, soff):
+    dst = fx.make_view(fx.add_offset(lds_i8, lds_off), fx.make_layout(1, 1))
+    fx.copy(atom, fx.slice(src, (None, voff)), dst, soffset=fx.Int32(soff))
+
+
+def _lds_i32(lds_base, off, n):
+    if n == 1:
+        return fx.Int32(lds_vec_load(lds_base, off, T.i32, T.i32))
+    return Vec(
+        lds_vec_load(lds_base, off, Vec.make_type(n, fx.Int32), fx.Int32, align=16)
+    )
+
+
+def _lane_ids(unit_zero):
+    tx = fx.thread_idx.x + unit_zero
+    lane = tx % 64
+    wave = fx.Int32(rocdl.readfirstlane(T.i32, tx // 64))
+    return lane, lane % 16, lane // 16, wave
+
+
+class _Ring:
+    """One ring K loop: ``kt`` 128-K steps over ``mr`` 16-row tiles, ``a_bytes``
+    activation bytes a row and step, ``n_mma`` MFMAs a row tile and step."""
+
+    def __init__(self, *, kt, mr, a_bytes, n_mma, nw, pf, nbuf):
+        assert nbuf >= pf + 2 and 0 < pf < kt and nbuf <= kt
+        self.kt, self.mr, self.a_bytes, self.n_mma = kt, mr, a_bytes, n_mma
+        self.pf, self.nbuf = pf, nbuf
+        self.slots = mr * a_bytes // 64
+        self.pitch = self.slots * _SLOT
+        assert self.slots % nw == 0 or nw % self.slots == 0
+
+    def slot_ids(self, wave, nw):
+        """The ring slots a wave issues each stage (waves share a slot when there are fewer slots than waves)."""
+        if self.slots < nw:
+            return [wave & fx.Int32(self.slots - 1)]
+        return [wave + fx.Int32(nw * j) for j in range(self.slots // nw)]
+
+    @property
+    def atom(self):
+        return fx.make_copy_atom(fx.rocdl.cdna4.BufferLoadAsyncLDS128b(), 128)
+
+    def fragment(self, lds_base, lane, k, mi):
+        """Row tile ``mi``'s activation operand at step ``k``: two slots (FP8) or one."""
+        st = (k % self.nbuf) * self.pitch
+        if self.a_bytes == 64:
+            return _lds_i32(lds_base, fx.Int32(st + mi * _SLOT) + lane * 16, 4)
+        lo = _lds_i32(lds_base, fx.Int32(st + 2 * mi * _SLOT) + lane * 16, 4)
+        hi = _lds_i32(lds_base, fx.Int32(st + (2 * mi + 1) * _SLOT) + lane * 16, 4)
+        return Vec.from_elements(
+            [lo[i] for i in range(4)] + [hi[i] for i in range(4)], fx.Int32
+        )
+
+    def run(self, *, issue, load_w, read_a, read_sa, mma, w_ring):
+        """The unrolled K loop. ``load_w(k)`` returns step ``k``'s weight loads as
+        thunks and a ``finish`` giving its weights; ``w_ring`` holds the first ``pf``
+        steps' weights, loaded by the caller."""
+        kt, mr, pf, nbuf = self.kt, self.mr, self.pf, self.nbuf
+        for t in range(nbuf - 1):
+            issue(t)
+        w_ring = list(w_ring)
+        acc = [
+            [fx.full(4, 0.0, fx.Float32) for _ in range(self.n_mma)] for _ in range(mr)
+        ]
+        rocdl.wait_asyncmark(nbuf - 2)
+        fx.gpu.barrier()
+        nxt = read_a(0, 0)
+        issue(nbuf - 1)
+        for k in range(kt):
+            w = w_ring.pop(0)
+            sa = read_sa(k)
+            pieces, finish = load_w(k + pf) if k + pf < kt else ([], None)
+            gap = max(1, mr * self.n_mma // max(len(pieces), 1))
+            n = 0
+            for mi in range(mr):
+                cur = nxt
+                if mi + 1 < mr:
+                    nxt = read_a(k, mi + 1)
+                elif k + 1 < kt:
+                    rocdl.wait_asyncmark(min(nbuf - 2, kt - 2 - k))
+                    rocdl.s_waitcnt(lgkmcnt=0)
+                    fx.gpu.barrier()
+                    nxt = read_a(k + 1, 0)
+                    if k + nbuf < kt:
+                        issue(k + nbuf)
+                for c in range(self.n_mma):
+                    if pieces and n % gap == 0:
+                        pieces.pop(0)()
+                    n += 1
+                    acc[mi][c] = mma(k, mi, c, acc[mi][c], w, cur, sa)
+                    rocdl.sched_barrier(0)
+            for p in pieces:
+                p()
+            if finish is not None:
+                w_ring.append(finish())
+        return acc
+
+
+def load_all(step):
+    pieces, finish = step
+    for p in pieces:
+        p()
+    return finish()
+
+
+def _rounds(nbytes, nw):
+    return ceildiv(ceildiv(nbytes, _SLOT), nw)
+
+
+_AMAX_FLOOR = 1e-10
+
+
+_INV_448 = 0x3B124925
+
+
+_DPP_SWAP_1 = 0xB1
+
+
+_DPP_SWAP_2 = 0x4E
+
+
+_OOB_UNIT8 = 1 << 27
+
+
+def _f32(bits):
+    return fx.Int32(bits).bitcast(fx.Float32)
+
+
+def _group_code(act_words):
+    """The E8M0 exponent of the 32-value group a lane quad holds (eight BF16 values a lane)."""
+    amax = fx.Float32(_AMAX_FLOOR)
+    for w in range_constexpr(4):
+        amax = fx.maxnumf(amax, ((act_words[w] & 0x7FFF) << 16).bitcast(fx.Float32))
+        amax = fx.maxnumf(amax, (act_words[w] & 0x7FFF0000).bitcast(fx.Float32))
+    for ctrl in (_DPP_SWAP_1, _DPP_SWAP_2):
+        bits = amax.bitcast(fx.Int32)
+        # Raw DPP quad permute: the dense kernel's in-quad exchange.
+        peer = fx.Int32(
+            rocdl_ops.update_dpp(T.i32, _raw(bits), _raw(bits), ctrl, 0xF, 0xF, False)
+        )
+        amax = fx.maxnumf(amax, peer.bitcast(fx.Float32))
+    bits = (amax * _f32(_INV_448)).bitcast(fx.Int32)
+    return fx.min(fx.max((bits + 0x7FFFFF).shrui(fx.Int32(23)), 1), 254)
+
+
+def _quant_words(act_words, code):
+    """A lane's eight E4M3 bytes (two i32) at the group exponent ``code``."""
+    scale = (fx.Int32(code) << 23).bitcast(fx.Float32)
+    pair_ty = T.vec(2, T.i16)
+    words = []
+    for h in range_constexpr(2):
+        pair = fx.full(2, 0, Int16).ir_value()
+        for sel in range_constexpr(2):
+            src = Vec.from_elements([act_words[2 * h + sel]], fx.Int32).bitcast(
+                fx.BFloat16
+            )
+            # Raw scaled convert: the dense kernel's BF16 -> E4M3 instruction.
+            pair = rocdl_ops.cvt_scalef32_pk_fp8_bf16(
+                pair_ty, pair, _raw(src), _raw(scale), sel == 1
+            )
+        words.append(fx.Vector(pair).bitcast(fx.Int32)[0])
+    return words
+
+
+def _f8_atom():
+    return fx.make_mma_atom(
+        fx.rocdl.cdna4.MFMA_Scale(
+            16, 16, 128, fx.Float8E4M3FN, fx.Float8E4M3FN, opsel_a=0, opsel_b=0
+        )
+    )
+
+
+def _mfma8(atom, acc, w, a, sw, sa):
+    wf = fx.make_rmem_tensor(8, fx.Int32)
+    af = fx.make_rmem_tensor(8, fx.Int32)
+    cf = fx.make_rmem_tensor(4, fx.Float32)
+    wf.store(w)
+    af.store(a)
+    cf.store(acc)
+    fx.gemm(atom, cf, wf, af, cf, scale_a=sw, scale_b=sa)
+    return cf.load()
+
+
+def _w_loader(*, wbuf, swbuf, blocks, scale_rows, k_dim, w_cm, k0):
+    """The per-step FP8 weight loads of one wave: ``blocks`` 16-row blocks (two 16-byte loads each: K
+    halves 0 and 1 of the step, the (16, 16) preshuffle) and the dword of 32x32 scales of each of
+    ``scale_rows`` (four K-group bytes a step). ``load_w(k)`` returns its loads as thunks and a
+    ``finish`` returning (weights, scale words)."""
+    sc_dwords = k_dim // _STEP_K
+
+    def load_w(k):
+        kg = k0 + k
+        wbox = [None] * len(blocks)
+        sbox = [None] * len(scale_rows)
+        pieces = []
+        for i, unit in enumerate(blocks):
+
+            def piece(i=i, unit=unit):
+                lo = _load_w(wbuf, unit, (2 * kg) * 256, w_cm)
+                hi = _load_w(wbuf, unit, (2 * kg + 1) * 256, w_cm)
+                wbox[i] = Vec.from_elements(
+                    [lo[j] for j in range(4)] + [hi[j] for j in range(4)], fx.Int32
+                )
+
+            pieces.append(piece)
+        for i, row in enumerate(scale_rows):
+
+            def scales(i=i, row=row):
+                sbox[i] = _load_w(swbuf, row * fx.Int32(sc_dwords), kg, 0, 1)
+
+            pieces.append(scales)
+        return pieces, lambda: (wbox, sbox)
+
+    return load_w
+
+
+def _scale_byte(word, q16):
+    return (word >> (q16 * 8)) & fx.Int32(255)
 
 __all__ = [
     "SHARED_BLOCK_M",
