@@ -10,6 +10,7 @@ import torch
 from aiter.jit.utils.chip_info import get_cu_num_device, get_gfx_runtime
 from aiter.ops.topk_decode_gate import (
     BACKEND_ADAPTIVE,
+    BACKEND_SINGLE_SPLIT,
     decode_adaptive_width,
     decode_backend_for_shape,
 )
@@ -32,6 +33,7 @@ from ..kernels.topk.topk_per_row_decode import (
 )
 from ..kernels.topk.topk_per_row_decode import (
     launch_topk_per_row_decode,
+    launch_topk_per_row_decode_long_row_split,
 )
 from ..kernels.topk.topk_per_row_decode_persistent import (
     build_topk_per_row_decode_one_workgroup_module,
@@ -735,6 +737,27 @@ def _decode_with_backend(
             stride0,
             rows,
             stream,
+        )
+        return
+
+    if backend == BACKEND_SINGLE_SPLIT and not full_rows:
+        # Mostly short rows with a few long ones: parts planned on device.
+        launch_topk_per_row_decode_long_row_split(
+            logits=logits,
+            next_n=next_n,
+            seq_lens=len_slot,
+            row_starts=starts,
+            indices=indices,
+            rows=rows,
+            width=width,
+            k=k,
+            stable=stable,
+            values=values,
+            arch=arch,
+            wave_size=wave_size,
+            num_cus=get_cu_num_device(logits.device.index),
+            stream=stream,
+            packed_rows=packed,
         )
         return
 

@@ -56,6 +56,9 @@ _FLYDSL_TOPK_DECODE_KS = (512, 1024, 2048, 4096)
 BACKEND_DEFAULT = "default"
 BACKEND_SINGLE = "single"
 BACKEND_ADAPTIVE = "adaptive"
+# The long-row split kernel (launch_topk_per_row_decode_long_row_split in
+# topk_per_row_decode): rows + a few extra CTAs for the long rows' parts.
+BACKEND_SINGLE_SPLIT = "single_split"
 
 # Which shapes the adaptive kernel is fastest for. One entry, with names in
 # place of the numbers:
