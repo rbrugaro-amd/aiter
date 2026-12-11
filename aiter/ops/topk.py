@@ -25,6 +25,7 @@ from .topk_decode_gate import (
     BACKEND_ADAPTIVE,  # noqa: F401
     BACKEND_DEFAULT,
     BACKEND_SINGLE,  # noqa: F401
+    BACKEND_SINGLE_SPLIT,  # noqa: F401
     _decode_backend,  # noqa: F401
     _in_bands,  # noqa: F401
     decode_adaptive_gate_width,  # noqa: F401

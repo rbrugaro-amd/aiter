@@ -10,6 +10,7 @@ candidates in the same launch. No CTA waits on another, so the grid never needs
 to be co-resident. Both the part and the merge run the one-block selector.
 """
 
+import os
 from functools import cache, lru_cache
 
 import flydsl.compiler as flyc
@@ -420,5 +421,353 @@ def launch_topk_per_row_decode(
         next_n,
         parts,
         rows * parts,
+        stream,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Long-row split (AITER_TOPK_DECODE_LONG_ROW_SPLIT, routed by topk_decode_gate).
+#
+# For a decode plane whose rows are mostly short with a few long ones, such as
+# a DCP rank's local logits when one request of the batch holds a far longer
+# context than the rest. The one-block kernel runs a row a block, so one long
+# row sets the launch's time; the kernel above splits long rows, but its grid
+# is rows * parts, and on short-row planes the CTAs that find no part cost more
+# than the split saves past two parts.
+#
+# This kernel launches rows + extra_ctas CTAs. CTA r < rows runs row r (its
+# first part, or the whole row); the extra CTAs run the further parts of the
+# long rows. Each row asks for len // part_elements parts (1 .. max_parts), in
+# row order, until extra_ctas is used up; every CTA derives the same plan from
+# the row lengths, so no host sync and no graph-capture hazard. Parts publish
+# their local top-k and the last to arrive merges, as above.
+# ---------------------------------------------------------------------------
+
+# The plan reads up to this many row lengths; the gate admits no more rows.
+LONG_ROW_SPLIT_MAX_ROWS = 128
+# Tuning knobs, read once at import; the defaults are the measured choice.
+_LONG_ROW_SPLIT_PART_ELEMENTS = int(
+    os.environ.get("AITER_TOPK_DECODE_LONG_ROW_SPLIT_PART_ELEMENTS", "16384")
+)
+_LONG_ROW_SPLIT_MAX_PARTS = int(
+    os.environ.get("AITER_TOPK_DECODE_LONG_ROW_SPLIT_MAX_PARTS", "8")
+)
+_LONG_ROW_SPLIT_EXTRA_CTAS = int(
+    os.environ.get("AITER_TOPK_DECODE_LONG_ROW_SPLIT_EXTRA_CTAS", "64")
+)
+
+
+def long_row_split_config(k: int, rows: int, num_cus: int) -> tuple[int, int, int]:
+    """(part_elements, max_parts, extra_ctas) of the long-row split."""
+    part_elements = max(_LONG_ROW_SPLIT_PART_ELEMENTS, (k + _VEC - 1) // _VEC * _VEC)
+    max_parts = max(1, min(_MAX_PARTS, _LONG_ROW_SPLIT_MAX_PARTS))
+    # Never more CTAs than two a CU, the one-block body's residency.
+    extra = max(0, min(_LONG_ROW_SPLIT_EXTRA_CTAS, 2 * num_cus - rows))
+    return part_elements, max_parts, extra
+
+
+@cache
+def build_topk_per_row_decode_split_module(
+    k: int,
+    stable: bool,
+    write_values: bool,
+    *,
+    wave_size: int,
+    arch: str,
+    part_elements: int,
+    packed_rows: bool = False,
+):
+    """Build the long-row split kernel; the grid is rows + extra_ctas CTAs."""
+    shared_storage, run_one_block_body = build_radix_topk_one_block_body(
+        k,
+        _BLOCK_THREADS,
+        True,
+        stable,
+        False,
+        wave_size=wave_size,
+        arch=arch,
+    )
+    max_rows = LONG_ROW_SPLIT_MAX_ROWS
+
+    @fx.struct
+    class ArrivalStorage:
+        last: fx.Array[fx.Int32, 1, 16]
+
+    @fx.struct
+    class PlanStorage:
+        extra: fx.Array[fx.Int32, max_rows, 16]
+        found: fx.Array[fx.Int32, 4, 16]
+
+    @flyc.kernel(
+        name=(
+            f"topk_per_row_decode_split_k{k}_w{wave_size}"
+            f"_v{int(write_values)}_s{int(stable)}_pe{part_elements}"
+            f"{'_packed' if packed_rows else ''}"
+        ),
+        known_block_size=[_BLOCK_THREADS, 1, 1],
+    )
+    def topk_per_row_decode_split_kernel(
+        input: fx.Tensor,
+        row_starts: fx.Tensor,
+        seq_lens: fx.Tensor,
+        indices: fx.Tensor,
+        value_output: fx.Tensor,
+        partial_indices: fx.Tensor,
+        partial_values: fx.Tensor,
+        counters: fx.Tensor,
+        width: fx.Int32,
+        next_n: fx.Int32,
+        max_parts: fx.Int32,
+        num_rows: fx.Int32,
+        extra_ctas: fx.Int32,
+    ):
+        tid = fx.thread_idx.x
+        t = fx.Int32(fx.thread_idx.x)
+        zero = fx.Int32(0)
+        one = fx.Int32(1)
+        block = fx.Int32(fx.block_idx.x)
+
+        allocator = fx.SharedAllocator()
+        storage = allocator.allocate(shared_storage)
+        last_part = (
+            allocator.allocate(ArrivalStorage).last.peek().view(fx.make_layout(1, 1))
+        )
+        plan = allocator.allocate(PlanStorage)
+        extra = plan.extra.peek().view(fx.make_layout(max_rows, 1))
+        found = plan.found.peek().view(fx.make_layout(4, 1))
+
+        # The plan. Thread t < max_rows: row t's extra parts, then their CTAs.
+        if tid == 0:
+            last_part[0] = zero
+            found[0] = fx.Int32(-1)
+            found[1] = zero
+            found[2] = one
+        if t < fx.Int32(max_rows):
+            valid = t < num_rows
+            plan_row = valid.select(t, zero)
+            plan_len = _row_length(plan_row, seq_lens, width, next_n)
+            want = plan_len // fx.Int32(part_elements)
+            want = (want < one).select(one, want)
+            want = (want > max_parts).select(max_parts, want)
+            extra[t] = valid.select(want - one, zero)
+        gpu.barrier()
+        if t < fx.Int32(max_rows):
+            before = zero
+            for j in range_constexpr(max_rows):
+                before = before + (fx.Int32(j) < t).select(extra[j], zero)
+            asked = extra[t]
+            left = extra_ctas - before
+            left = (left < zero).select(zero, left)
+            granted = (asked > left).select(left, asked)
+            slot = block - num_rows
+            hit_extra = (
+                (block >= num_rows) & (slot >= before) & (slot < before + granted)
+            )
+            hit_first = (block == t) & (t < num_rows)
+            if hit_extra | hit_first:
+                found[0] = t
+                found[1] = hit_extra.select(slot - before + one, zero)
+                found[2] = granted + one
+        gpu.barrier()
+
+        mapped_row = found[0]
+        part = found[1]
+        active_parts = found[2]
+        mapped = mapped_row >= zero
+        row = mapped.select(mapped_row, zero)
+
+        full_len = _row_length(row, seq_lens, width, next_n)
+        direct_row = active_parts == one
+        chunk = (full_len // (active_parts * fx.Int32(_VEC))) * fx.Int32(_VEC)
+        row_start = part * chunk
+        row_end = (part == active_parts - one).select(full_len, row_start + chunk)
+        active = mapped & (part < active_parts)
+        merge_len = active_parts * fx.Int32(k)
+
+        read_row = fx.Int32(0) if packed_rows else row
+        packed_start = row_starts[row] if packed_rows else zero
+        logits_row = fx.slice(input, (read_row, None))
+        final_indices = fx.slice(indices, (row, None))
+        final_values = fx.slice(value_output, (row, None))
+        part_indices = fx.slice(partial_indices, (row, None))
+        part_values = fx.slice(partial_values, (row, None))
+
+        def run_first_trip():
+            # A direct row writes the final output; a part writes candidates.
+            input_iter = fx.add_offset(
+                fx.get_iter(logits_row), packed_start + row_start
+            )
+            seg_len = row_end - row_start
+            part_offset_bytes = fx.Int64(part * fx.Int32(k)) * 4
+            index_addr = direct_row.select(
+                fx.Int64(ptrtoint(fx.get_iter(final_indices))),
+                fx.Int64(ptrtoint(fx.get_iter(part_indices))) + part_offset_bytes,
+            )
+            value_addr = direct_row.select(
+                fx.Int64(ptrtoint(fx.get_iter(final_values))),
+                fx.Int64(ptrtoint(fx.get_iter(part_values))) + part_offset_bytes,
+            )
+            index_ptr = fx.inttoptr(
+                fx.PointerType.get(
+                    fx.Int32.ir_type,
+                    address_space=fx.AddressSpace.Global,
+                    alignment=4,
+                ),
+                index_addr,
+            )
+            value_ptr = fx.inttoptr(
+                fx.PointerType.get(
+                    fx.Float32.ir_type,
+                    address_space=fx.AddressSpace.Global,
+                    alignment=4,
+                ),
+                value_addr,
+            )
+            run_one_block_body(
+                storage,
+                input_iter,
+                seg_len,
+                fx.make_view(index_ptr, final_indices.layout),
+                fx.make_view(value_ptr, final_values.layout),
+                row_start,
+                write_row_values=fx.Boolean(write_values) | ~direct_row,
+            )
+
+        def arrive(last_part):
+            # Every wave drains its stores before lane 0 publishes the CTA.
+            if const_expr(arch.startswith("gfx12")):
+                rocdl.s_wait_storecnt(0)
+            else:
+                rocdl.s_waitcnt(vmcnt=0)
+            gpu.barrier()
+            if tid == 0:
+                fence_agent_release()
+                counter_addr = (
+                    fx.Int64(ptrtoint(fx.get_iter(counters))) + fx.Int64(row) * 4
+                )
+                arrived = fx.Int32(atomic_add_agent(counter_addr, one))
+                is_last = arrived == active_parts - one
+                if is_last:
+                    # Every part has counted in: rearm for the next launch.
+                    atomic_add_agent(counter_addr, zero - active_parts)
+                    fence_agent_acquire()
+                last_part[0] = is_last.select(one, zero)
+            gpu.barrier()
+
+        def run_merge_trip():
+            labels = fx.rocdl.make_buffer_tensor(
+                fx.make_view(
+                    fx.get_iter(part_indices), fx.make_layout(_MAX_ROW_ELEMENTS, 1)
+                ),
+                num_records_bytes=fx.Int64(merge_len) * 4,
+            )
+            run_one_block_body(
+                storage,
+                fx.get_iter(part_values),
+                merge_len,
+                final_indices,
+                final_values,
+                zero,
+                row_labels=labels,
+                write_row_values=write_values,
+            )
+
+        if active:
+            run_first_trip()
+        if active & ~direct_row:
+            arrive(last_part)
+        if last_part[0] != zero:
+            run_merge_trip()
+
+    @flyc.jit
+    def launch_topk_per_row_decode_split_kernel(
+        input: fx.Tensor,
+        row_starts: fx.Tensor,
+        seq_lens: fx.Tensor,
+        indices: fx.Tensor,
+        values: fx.Tensor,
+        partial_indices: fx.Tensor,
+        partial_values: fx.Tensor,
+        counters: fx.Tensor,
+        width: fx.Int32,
+        next_n: fx.Int32,
+        max_parts: fx.Int32,
+        num_rows: fx.Int32,
+        extra_ctas: fx.Int32,
+        blocks: fx.Int32,
+        stream: fx.Stream,
+    ):
+        topk_per_row_decode_split_kernel(
+            input,
+            row_starts,
+            seq_lens,
+            indices,
+            values,
+            partial_indices,
+            partial_values,
+            counters,
+            width,
+            next_n,
+            max_parts,
+            num_rows,
+            extra_ctas,
+        ).launch(grid=(blocks, 1, 1), block=(_BLOCK_THREADS, 1, 1), stream=stream)
+
+    return launch_topk_per_row_decode_split_kernel
+
+
+def launch_topk_per_row_decode_long_row_split(
+    *,
+    logits: torch.Tensor,
+    next_n: int,
+    seq_lens: torch.Tensor,
+    row_starts: torch.Tensor,
+    indices: torch.Tensor,
+    rows: int,
+    width: int,
+    k: int,
+    stable: bool,
+    values: torch.Tensor | None,
+    arch: str,
+    wave_size: int,
+    num_cus: int,
+    stream: torch.cuda.Stream,
+    packed_rows: bool,
+) -> None:
+    """The long-row split launch: rows + extra CTAs, parts planned on device."""
+    if rows > LONG_ROW_SPLIT_MAX_ROWS:
+        raise ValueError(
+            f"the long-row split plans at most {LONG_ROW_SPLIT_MAX_ROWS} rows, "
+            f"got {rows}"
+        )
+    part_elements, max_parts, extra = long_row_split_config(k, rows, num_cus)
+    launcher = build_topk_per_row_decode_split_module(
+        k,
+        stable,
+        values is not None,
+        wave_size=wave_size,
+        arch=arch,
+        part_elements=part_elements,
+        packed_rows=packed_rows,
+    )
+    partial_indices, partial_values, counters = _get_workspace(
+        indices.device, stream.cuda_stream, rows, max_parts * k
+    )
+    run_topk_launcher(
+        launcher,
+        logits,
+        row_starts,
+        seq_lens,
+        indices,
+        values if values is not None else logits,
+        partial_indices,
+        partial_values,
+        counters,
+        width,
+        next_n,
+        max_parts,
+        rows,
+        extra,
+        rows + extra,
         stream,
     )
