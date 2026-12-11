@@ -102,8 +102,16 @@ def _plane(lens, width, ties, seed):
     return x, L
 
 
+def _order_key(v):
+    """The kernels' rank: ascending key == descending value, -0.0 below +0.0
+    (op_tests/test_topk_per_row_stable.py's twiddle_in)."""
+    bits = v.contiguous().view(torch.int32).to(torch.int64) & 0xFFFFFFFF
+    return torch.where(bits >> 31 == 1, bits, bits ^ 0x7FFFFFFF)
+
+
 def _reference(x, lens, k):
-    """Value descending, smaller index on ties, first k, ascending by index."""
+    """By the kernels' order key, smaller index on ties, first k, ascending by
+    index."""
     rows = x.shape[0]
     idx = torch.full((rows, k), -1, dtype=torch.int32, device="cuda")
     val = torch.full((rows, k), float("-inf"), device="cuda")
@@ -111,7 +119,7 @@ def _reference(x, lens, k):
         if n == 0:
             continue
         v = x[r, :n]
-        o = torch.sort(v, descending=True, stable=True).indices[: min(k, n)]
+        o = torch.sort(_order_key(v), stable=True).indices[: min(k, n)]
         o = torch.sort(o).values
         idx[r, : o.numel()] = o.int()
         val[r, : o.numel()] = v[o]
