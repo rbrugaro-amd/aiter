@@ -50,6 +50,27 @@ _FLYDSL_TOPK_DECODE_GATES = {
 }
 _FLYDSL_TOPK_DECODE_KS = (512, 1024, 2048, 4096)
 
+# Long-row split, off by default: AITER_TOPK_DECODE_LONG_ROW_SPLIT=1 sends the
+# planes below to the long-row split kernel (`topk_per_row_decode`'s
+# `launch_topk_per_row_decode_long_row_split`: rows + a few extra CTAs that take
+# the further parts of the long rows), not to the one-block kernel. For callers
+# whose rows are mostly short with an occasional long one: a DCP rank's local
+# decode logits (max_model_len / world wide) when one request of the batch holds
+# a far longer context than the rest. The one-block kernel runs a row a block,
+# so that one row sets the whole launch's time. The single-launch bands above
+# were fitted on full buffers and decline these shapes. (min width, max width,
+# max rows), inclusive; measured on gfx950 at k=2048, stable, 131072 wide.
+_LONG_ROW_SPLIT = os.environ.get("AITER_TOPK_DECODE_LONG_ROW_SPLIT", "0") in (
+    "1",
+    "true",
+    "True",
+    "yes",
+    "YES",
+)
+_LONG_ROW_SPLIT_GATES = {
+    "gfx950": (65_536, 262_144, 128),
+}
+
 # What the gate answers. `default` names no kernel: the call keeps its entry
 # point's own dispatch, which runs the FlyDSL one-block kernel where that is
 # enabled and the C++ one-block kernel elsewhere.
@@ -232,8 +253,13 @@ def _decode_backend(
     k: int,
     indices_only: bool,
     adaptive_width: int | None,
+    long_row_split: bool = False,
 ) -> str:
     """Which of the four decode kernels is fastest for this shape.
+
+    `long_row_split` (the AITER_TOPK_DECODE_LONG_ROW_SPLIT flag) admits
+    `_LONG_ROW_SPLIT_GATES` ahead of the single-launch bands; the adaptive
+    bands keep their shapes.
 
     The two tables read different lengths and must keep doing so. The adaptive
     bands read `adaptive_width`, the caller's bound rounded up to a measured
@@ -250,6 +276,14 @@ def _decode_backend(
         per_k = _ADAPTIVE_BANDS.get((arch, cu_count), {}).get(stable, {})
         if _in_bands(per_k.get(k, ()), adaptive_width, num_rows):
             return BACKEND_ADAPTIVE
+    split = _LONG_ROW_SPLIT_GATES.get(arch) if long_row_split else None
+    if (
+        split is not None
+        and k in _FLYDSL_TOPK_DECODE_KS
+        and split[0] <= width <= split[1]
+        and num_rows <= split[2]
+    ):
+        return BACKEND_SINGLE_SPLIT
     if (
         arch in _FLYDSL_TOPK_DECODE_GATES
         and k in _FLYDSL_TOPK_DECODE_KS
@@ -362,4 +396,5 @@ def decode_backend_for_shape(
             if max_row_len is None or max_row_len < 1 or seq_lens is None
             else decode_adaptive_gate_width(width, max_row_len)
         ),
+        _LONG_ROW_SPLIT,
     )

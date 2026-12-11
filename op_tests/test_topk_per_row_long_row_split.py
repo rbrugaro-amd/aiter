@@ -1,9 +1,12 @@
 # SPDX-License-Identifier: MIT
 # Copyright (C) 2024-2026, Advanced Micro Devices, Inc. All rights reserved.
 
-"""Decode top-k long-row split kernel (backend `single_split`).
+"""Decode top-k long-row split (AITER_TOPK_DECODE_LONG_ROW_SPLIT, off by default).
 
-On planes of mostly short rows with a few long ones (a DCP rank's
+The gate: off unless the flag is set; set, it admits only its own band on its
+own arches, and leaves the adaptive bands and every other shape alone.
+
+The kernel: on planes of mostly short rows with a few long ones (a DCP rank's
 local decode logits when one request holds a far longer context), the split
 kernel must select what the one-block kernel selects. Stable: the same indices
 in the same (ascending) order and the same values, ties to the smaller index.
@@ -32,6 +35,57 @@ needs_gfx950 = pytest.mark.skipif(
     not torch.cuda.is_available() or _arch() != "gfx950",
     reason="the long-row split band is gfx950 only",
 )
+
+
+# ---------------------------------------------------------------------- gate
+
+
+def test_flag_off_by_default(monkeypatch):
+    monkeypatch.delenv("AITER_TOPK_DECODE_LONG_ROW_SPLIT", raising=False)
+    import importlib
+
+    fresh = importlib.reload(gate)
+    try:
+        assert fresh._LONG_ROW_SPLIT is False
+    finally:
+        importlib.reload(gate)
+
+
+@pytest.mark.parametrize("stable", [True, False])
+def test_gate_off_keeps_todays_answer(stable):
+    for width in (65_536, 131_072, 262_144):
+        for rows in (1, 32, 60, 80, 120, 128):
+            off = gate._decode_backend(
+                "gfx950", 256, stable, width, rows, 2048, False, None, False
+            )
+            assert off != gate.BACKEND_SINGLE_SPLIT
+
+
+@pytest.mark.parametrize("stable", [True, False])
+def test_gate_on_band(stable):
+    def on(width, rows, k=2048, arch="gfx950", indices_only=False, aw=None):
+        return gate._decode_backend(
+            arch, 256, stable, width, rows, k, indices_only, aw, True
+        )
+
+    split = gate.BACKEND_SINGLE_SPLIT
+    for width in (65_536, 131_072, 200_000, 262_144):
+        for rows in (1, 5, 60, 80, 100, 120, 128):
+            for k in (512, 1024, 2048, 4096):
+                assert on(width, rows, k) == split, (width, rows, k)
+    # outside the band: today's answer
+    for width, rows in ((65_535, 80), (262_145, 80), (131_072, 129)):
+        assert on(width, rows) == gate._decode_backend(
+            "gfx950", 256, stable, width, rows, 2048, False, None, False
+        )
+    assert on(131_072, 80, k=256) != split
+    assert on(131_072, 80, arch="gfx942") != split
+    # an adaptive band keeps its shape (indices only, bounded)
+    if stable:
+        got = on(262_144, 8, k=4096, indices_only=True, aw=262_144)
+    else:
+        got = on(262_144, 2, k=2048, indices_only=True, aw=262_144)
+    assert got == gate.BACKEND_ADAPTIVE
 
 
 # -------------------------------------------------------------------- kernel
@@ -186,3 +240,20 @@ def test_split_graph_replay(stable):
         torch.cuda.synchronize()
         ridx, rval = _reference(x, lens, k)
         _check(idx, val, ridx, rval, x, lens, k, stable)
+
+
+@needs_gfx950
+def test_public_entry_point_under_flag(monkeypatch):
+    """With the flag set, `top_k_per_row_decode` reaches the split kernel on a
+    DCP-shaped call and returns what it returned without the flag."""
+    width, rows, k = 131_072, 80, 2048
+    lens = _mixed_lens(rows, width, 96_256, seed=9)
+    x, L = _plane(lens, width, False, seed=9)
+    off = _run(x, L, k, True, True, split=False)
+    monkeypatch.setattr(gate, "_LONG_ROW_SPLIT", True)
+    idx = torch.empty((rows, k), dtype=torch.int32, device="cuda")
+    val = torch.empty((rows, k), device="cuda")
+    call = (x, 1, L, idx, rows, x.stride(0), x.stride(1), k, True, val)
+    assert topk.decode_backend_for_call(*call) == gate.BACKEND_SINGLE_SPLIT
+    on = _run(x, L, k, True, True, split=False)
+    assert torch.equal(on[0], off[0]) and torch.equal(on[1], off[1])
