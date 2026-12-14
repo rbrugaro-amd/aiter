@@ -89,6 +89,21 @@ GPUS_PER_NODE = 8
 TILE_M = 32
 
 _COMM_QUANT = {"none": "none", "fp8": "fp8_blockwise_1x32"}
+
+# Decode-size options (constructor argument None = this environment variable, default on).
+_ENV_SKIP_EMPTY = "AITER_MEGAMOE_INTERNODE_SKIP_EMPTY_EXPERTS"
+_ENV_LIVE_RAIL = "AITER_MEGAMOE_INTERNODE_LIVE_RAIL_ROWS"
+_ENV_DEFER_REAP = "AITER_MEGAMOE_INTERNODE_DEFER_RETURN_REAP"
+
+
+def _decode_option(value: bool | None, env_name: str) -> bool:
+    """``value`` if given, else ``env_name`` (unset or anything but 0/false/off = True)."""
+    if value is not None:
+        return bool(value)
+    import os
+
+    raw = os.environ.get(env_name, "1").strip().lower()
+    return raw not in ("0", "false", "off", "no")
 _FP4_DTYPES = (torch.uint8, getattr(torch, "float4_e2m1fn_x2", torch.uint8))
 
 # Parity-planed regions as stage2 kernel1 / kernel2 expect them, in order.
@@ -294,6 +309,12 @@ class MegaMoEInternode:
       Above ``max_tok_per_rank`` 1024 the rail regions are packed into MRs of
       at most 1 GiB; a capacity whose single region exceeds that is rejected.
     * ``gpus_per_node``: must be 8.
+    The next three default to True; None (the default) reads
+    ``AITER_MEGAMOE_INTERNODE_SKIP_EMPTY_EXPERTS``,
+    ``AITER_MEGAMOE_INTERNODE_LIVE_RAIL_ROWS`` and
+    ``AITER_MEGAMOE_INTERNODE_DEFER_RETURN_REAP`` (``0`` turns one off) at
+    construction, so a deployment can A/B them without a code change.
+
     * ``skip_empty_experts`` (default True): on the unsplit Stage1 path
       (``split_local=0``) an expert that receives no route this forward is
       neither computed by GMM1 nor visited by GEMM2, so a decode-size call
@@ -337,8 +358,8 @@ class MegaMoEInternode:
         swiglu_limit: float = 0.0, fanout_masks: tuple[int, ...] = (),
         comm_quant: str = "fp8", communicator=None, max_recv_routes_per_rank: int | None = None,
         act: str = "silu", situ_beta: float = 1.0, situ_linear_beta: float = 1.0,
-        gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool = True,
-        live_rail_rows: bool = True, defer_return_reap: bool = True):
+        gpus_per_node: int = GPUS_PER_NODE, skip_empty_experts: bool | None = None,
+        live_rail_rows: bool | None = None, defer_return_reap: bool | None = None):
     # fmt: on
         if mega_scheme != "fixedslot":
             raise ValueError("mega_scheme must be 'fixedslot'")
@@ -371,9 +392,9 @@ class MegaMoEInternode:
         self.epr = self.experts // self.world_size
         self.topk = int(topk)
         self.mtpr = int(max_tok_per_rank)
-        self.skip_empty_experts = bool(skip_empty_experts)
-        self.live_rail_rows = bool(live_rail_rows)
-        self.defer_return_reap = bool(defer_return_reap)
+        self.skip_empty_experts = _decode_option(skip_empty_experts, _ENV_SKIP_EMPTY)
+        self.live_rail_rows = _decode_option(live_rail_rows, _ENV_LIVE_RAIL)
+        self.defer_return_reap = _decode_option(defer_return_reap, _ENV_DEFER_REAP)
         self.swiglu_limit = float(swiglu_limit)
         self.activation = str(activation)
         self.act = self.activation
