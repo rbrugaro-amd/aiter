@@ -37,6 +37,9 @@ def _get_compiled_mxfp4_gemm1_port(
     k_wave=1,
     bf16_act_quant=False,
     unsorted_topk=0,
+    pad_skip=False,
+    a_depth=2,
+    k_stages=0,
 ):
     from .kernels.mxfp4_gemm1 import compile_gemm1_a4w4_port
 
@@ -64,6 +67,9 @@ def _get_compiled_mxfp4_gemm1_port(
         k_wave=k_wave,
         bf16_act_quant=bf16_act_quant,
         unsorted_topk=unsorted_topk,
+        pad_skip=pad_skip,
+        a_depth=a_depth,
+        k_stages=k_stages,
     )
 
 
@@ -248,6 +254,9 @@ def flydsl_mxfp4_gemm1(
     sorted_token_ids=None,
     sorted_weights=None,
     moe_buf=None,
+    pad_skip=False,
+    a_depth=2,
+    k_stages=0,
 ):
     """Launch GEMM1; v2 output keeps payload rows in expert-sorted order.
 
@@ -304,6 +313,9 @@ def flydsl_mxfp4_gemm1(
         k_wave,
         bf16_act_quant,
         topk if unsorted else 0,
+        pad_skip,
+        a_depth,
+        k_stages,
     )
     grid = gemm1_grid(n_tokens, BM, NE=NE, TOPK=topk, INTER=D_INTER, BN=BN)
     _moe_kernels._run_compiled(

@@ -8,6 +8,10 @@ _MXMOE_NUMERIC_TOKENS = {
     "SK": "kSplitK",
     "KW": "k_wave",
     "XCD": "xcd_swizzle",
+    # GEMM1 k-split pipeline (BM128 BN256 4-wave A4W4): K pipeline depth and A
+    # register-staging depth.
+    "KS": "k_stages",
+    "AD": "a_depth",
 }
 _MXMOE_G1_FLAG_TOKENS = {
     "NT",
@@ -22,6 +26,8 @@ _MXMOE_G1_FLAG_TOKENS = {
     "BF16Q",
     # fused_moe skips the sort: GEMM1 takes one BM16 block per route.
     "UNSORTED",
+    # GEMM1 skips the MFMAs / activation math of sorting-padding rows (same bits).
+    "PS",
 }
 _MXMOE_G2_FLAG_TOKENS = {"NT", "ATOMIC", "F4OUT", "CSHUFFLE"}
 _MXMOE_NUMERIC_RE = re.compile(r"^([A-Z]+)(\d+)$")
@@ -136,6 +142,9 @@ def _parse_mxfp4_g1_kname_cached(kname: str) -> dict:
         "k_wave": nums.get("k_wave", 1),
         "bf16_act_quant": "BF16Q" in flags,
         "unsorted": "UNSORTED" in flags,
+        "pad_skip": "PS" in flags,
+        "a_depth": nums.get("a_depth", 2),
+        "k_stages": nums.get("k_stages", 0),
     }
 
 

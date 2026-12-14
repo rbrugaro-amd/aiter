@@ -101,6 +101,9 @@ def _job_key(job: dict) -> tuple:
             job["num_waves"],
             job["k_wave"],
             job.get("unsorted", False),
+            job.get("pad_skip", False),
+            job.get("a_depth", 2),
+            job.get("k_stages", 0),
             job["bf16_act_quant"],
         )
     return (
@@ -258,6 +261,9 @@ def parse_csv(
                                 "k_wave": p1.get("k_wave", 1),
                                 "bf16_act_quant": p1["bf16_act_quant"],
                                 "unsorted": p1["unsorted"],
+                                "pad_skip": p1["pad_skip"],
+                                "a_depth": p1["a_depth"],
+                                "k_stages": p1["k_stages"],
                             }
                         )
 
@@ -432,6 +438,9 @@ def _compile_stage1(job):
         sorted_token_ids=d,
         sorted_weights=d,
         moe_buf=d,
+        pad_skip=job.get("pad_skip", False),
+        a_depth=job.get("a_depth", 2),
+        k_stages=job.get("k_stages", 0),
         stream=0,
     )
 
