@@ -540,6 +540,9 @@ def _sparse_mla_fwd_gfx950_fp8(
     inv_rope_positions,
     inv_rope_cos_sin_cache,
     out_mxfp8,
+    has_invalid=False,
+    table_width=0,
+    plan=None,
 ):
     """gfx950's kernel for a per-tensor fp8 cache with fp8 dots
     (_gluon_kernels/gfx950/attention/sparse_mla_fp8.py) and, when split, the
@@ -551,8 +554,12 @@ def _sparse_mla_fwd_gfx950_fp8(
     extra_kv), both caches in one allocation under one scale are read as one list
     in one loop, from the lower of the two; otherwise in two loops, each from its
     own cache. Host metadata only (storage pointers, strides, scale identity):
-    safe under graph capture."""
+    safe under graph capture. has_invalid: -1 ids in a flat list (masked).
+    table_width > 0: kv_indices is a flat [C, table_width] table, and kv_indptr
+    is not read. plan: a config row ({"BLOCK_H", "SPLITS", "num_warps"}) in place
+    of _fp8_plan."""
     C, H, row = q.shape
+    assert not has_invalid or (extra_kv is None and block_size == 1)
     if cache.numel() == 0 or (extra_kv is not None and extra_kv.numel() == 0):
         return None  # an empty key list still gathers row 0
     kv, x_kv, x_ks = cache, None, None
@@ -613,7 +620,10 @@ def _sparse_mla_fwd_gfx950_fp8(
     avg_topk = kv_indices.numel() / max(1, C)
     if extra_kv is not None:
         avg_topk += extra_indices.numel() / max(1, C)
-    block_h, num_splits = _fp8_plan(C, H, avg_topk, x_kv is not None)
+    if plan is None:
+        block_h, num_splits = _fp8_plan(C, H, avg_topk, x_kv is not None)
+    else:
+        block_h, num_splits = plan["BLOCK_H"], plan["SPLITS"]
     if kv_splits is not None:
         num_splits = max(1, int(kv_splits))
     split = num_splits > 1
@@ -671,15 +681,17 @@ def _sparse_mla_fwd_gfx950_fp8(
         ROPE_TAIL=rope,
         # how far (log2) a score may beat the running max before the max moves;
         # most tiles then skip the accumulator rescale. 0 is the exact max.
-        LAZY_LOG2=8,
+        LAZY_LOG2=(plan or {}).get("LAZY_LOG2", 8),
         ADDR64=addr64,
         MAIN_BLOCK_LOG2=main[2],
         EXTRA_BLOCK_LOG2=extra[2],
         HEAD_BLOCKS=head_blocks,
         NUM_XCDS=xcds,
+        HAS_INVALID=has_invalid,
+        TABLE_WIDTH=table_width,
         **epilogue,
         # the RoPE tile needs key waves: 64 heads take 8 waves there
-        num_warps=8 if (rope and block_h == 64) else 4,
+        num_warps=(plan or {}).get("num_warps", 8 if (rope and block_h == 64) else 4),
         waves_per_eu=2,
         # no AGPRs: Triton 3.9's LLVM infers it, 3.8's splits the budget in two
         llvm_fn_attrs="amdgpu-agpr-alloc=0",
@@ -745,6 +757,21 @@ def _h64_decode_config(q, cache, block_size, table_width, out) -> dict | None:
         return None
     cfg = _h64_rows().get(f"M_{C}")
     return cfg
+
+
+# EXPERIMENT (fold): the existing fp8 kernel's plan per row count.
+_H64_FOLD_PLAN = {
+    # best of a BLOCK_H x SPLITS x num_warps sweep (hot cache); LAZY_LOG2 0 passes
+    # the 2e-2 test bound, the launcher's default 8 does not
+    1: {"BLOCK_H": 32, "SPLITS": 16, "num_warps": 4, "LAZY_LOG2": 0},
+    2: {"BLOCK_H": 32, "SPLITS": 16, "num_warps": 4, "LAZY_LOG2": 0},
+    4: {"BLOCK_H": 32, "SPLITS": 16, "num_warps": 4, "LAZY_LOG2": 0},
+    8: {"BLOCK_H": 32, "SPLITS": 16, "num_warps": 4, "LAZY_LOG2": 0},
+    12: {"BLOCK_H": 32, "SPLITS": 8, "num_warps": 8, "LAZY_LOG2": 0},
+    16: {"BLOCK_H": 32, "SPLITS": 8, "num_warps": 8, "LAZY_LOG2": 0},
+    24: {"BLOCK_H": 32, "SPLITS": 4, "num_warps": 8, "LAZY_LOG2": 0},
+    32: {"BLOCK_H": 32, "SPLITS": 4, "num_warps": 8, "LAZY_LOG2": 0},
+}
 
 
 def _h64_cache_forms(kv) -> tuple[bool, bool]:
@@ -1143,19 +1170,35 @@ def sparse_mla_fwd(
         and kv_splits is None
         and not (skip_reduce or return_lse or has_sink or has_extra or epilogue)
     ):
-        cfg = _h64_decode_config(q, cache, block_size, table_width, out)
-        if cfg is not None:
-            out = _sparse_mla_fwd_gfx950_fp8_h64(
+        plan = _H64_FOLD_PLAN.get(num_queries) if table_width == _H64_TOPK else None
+        if plan is not None and num_heads == _H64_HEADS and block_size == 1:
+            res = _sparse_mla_fwd_gfx950_fp8(
                 q,
                 q_scale,
+                kv_buffer,
                 cache,
+                block_size,
                 kv_scale,
+                kv_indptr,
                 kv_indices,
                 softmax_scale,
                 out,
-                cfg,
+                kv_splits=None,
+                attn_sink=None,
+                return_lse=False,
+                extra_kv=None,
+                extra_kv_scale=None,
+                extra_indptr=None,
+                extra_indices=None,
+                inv_rope_positions=None,
+                inv_rope_cos_sin_cache=None,
+                out_mxfp8=None,
+                has_invalid=True,
+                table_width=table_width,
+                plan=plan,
             )
-            return out, None
+            if res is not None:
+                return res
     # gfx950's fp8 kernel, where it can address the caches. -1 sentinels and
     # skip_reduce run the generic one, and the epilogue needs the rope inside the
     # row.
