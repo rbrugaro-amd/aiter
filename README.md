@@ -14,5 +14,7 @@ Upstream-facing PR bodies (no internal references; paste these): `pr_drafts/upst
 
 Handoff (branches, image, what to test per PR): [HANDOFF_glm52_aiter_prs.md](HANDOFF_glm52_aiter_prs.md).
 
+Rules and reviewer feedback for any agent preparing or updating an AITER PR: [AITER_PR_RULES.md](AITER_PR_RULES.md). Read it, and the AITER README files it lists, before writing code.
+
 Assessment and benchmark data behind these drafts: `benchmarks/` on this branch, and
 `/home/rbrugaro/code/templating-infra/aiter/` on the cluster (assessment.md, bench_plan.md, bench/results/).
