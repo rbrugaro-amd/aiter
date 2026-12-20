@@ -665,7 +665,7 @@ def _h64_reference(q8, q_scale, cache, ks, ids, ptr, sm):
 @pytest.mark.parametrize("draw", ["benign", "wide", "scaled"])
 def test_sparse_mla_fp8_h64_decode(C, draw):
     """GLM-5.2 EP8 decode: 64 heads, fp8 q, a -1-padded [C, 2048] table and fp8
-    dots run gfx950's 64-head decode kernels (sparse_mla_fp8_h64_*.py)."""
+    dots, the "_sparse_mla_fp8_h64" config rows (small kernel, or fp8 kernel)."""
     _skip_unless_fp8_kernel()
     sm = 0.0625
     q8, q_scale, cache, ks, ptr, ids = _h64_inputs(C, draw, seed=C)

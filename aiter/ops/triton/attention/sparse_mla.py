@@ -540,6 +540,7 @@ def _sparse_mla_fwd_gfx950_fp8(
     inv_rope_positions,
     inv_rope_cos_sin_cache,
     out_mxfp8,
+    h64=None,
 ):
     """gfx950's kernel for a per-tensor fp8 cache with fp8 dots
     (_gluon_kernels/gfx950/attention/sparse_mla_fp8.py) and, when split, the
@@ -551,7 +552,8 @@ def _sparse_mla_fwd_gfx950_fp8(
     extra_kv), both caches in one allocation under one scale are read as one list
     in one loop, from the lower of the two; otherwise in two loops, each from its
     own cache. Host metadata only (storage pointers, strides, scale identity):
-    safe under graph capture."""
+    safe under graph capture. h64: a "_sparse_mla_fp8_h64" config row; the call is
+    then the 64-head decode, kv_indices a flat [C, 2048] table with -1 sentinels."""
     C, H, row = q.shape
     if cache.numel() == 0 or (extra_kv is not None and extra_kv.numel() == 0):
         return None  # an empty key list still gathers row 0
@@ -613,7 +615,10 @@ def _sparse_mla_fwd_gfx950_fp8(
     avg_topk = kv_indices.numel() / max(1, C)
     if extra_kv is not None:
         avg_topk += extra_indices.numel() / max(1, C)
-    block_h, num_splits = _fp8_plan(C, H, avg_topk, x_kv is not None)
+    if h64 is None:
+        block_h, num_splits = _fp8_plan(C, H, avg_topk, x_kv is not None)
+    else:
+        block_h, num_splits = h64["BLOCK_H"], h64["SPLITS"]
     if kv_splits is not None:
         num_splits = max(1, int(kv_splits))
     split = num_splits > 1
@@ -638,6 +643,10 @@ def _sparse_mla_fwd_gfx950_fp8(
     )
     q_bf16 = q.dtype == torch.bfloat16
     rope = row - 512
+    # the RoPE tile needs key waves: 64 heads take 8 waves there
+    num_warps = 8 if (rope and block_h == 64) else 4
+    if h64 is not None:
+        num_warps = h64["num_warps"]
     _sparse_mla_fp8[grid](
         q_ptr=q if q_bf16 else q.view(torch.uint8),
         kv_ptr=kv,
@@ -671,15 +680,16 @@ def _sparse_mla_fwd_gfx950_fp8(
         ROPE_TAIL=rope,
         # how far (log2) a score may beat the running max before the max moves;
         # most tiles then skip the accumulator rescale. 0 is the exact max.
-        LAZY_LOG2=8,
+        LAZY_LOG2=8 if h64 is None else h64["LAZY_LOG2"],
         ADDR64=addr64,
         MAIN_BLOCK_LOG2=main[2],
         EXTRA_BLOCK_LOG2=extra[2],
         HEAD_BLOCKS=head_blocks,
         NUM_XCDS=xcds,
+        HAS_INVALID=h64 is not None,
+        TABLE_WIDTH=0 if h64 is None else _H64_TOPK,
         **epilogue,
-        # the RoPE tile needs key waves: 64 heads take 8 waves there
-        num_warps=8 if (rope and block_h == 64) else 4,
+        num_warps=num_warps,
         waves_per_eu=2,
         # no AGPRs: Triton 3.9's LLVM infers it, 3.8's splits the budget in two
         llvm_fn_attrs="amdgpu-agpr-alloc=0",
@@ -764,8 +774,8 @@ def _h64_rows() -> dict:
 def _sparse_mla_fwd_gfx950_fp8_h64(
     q, q_scale, cache, kv_scale, kv_indices, softmax_scale, out, cfg
 ):
-    """64-head fp8 decode: one partials launch and one merge launch, with the
-    per-row knobs of cfg (see _h64_decode_config). Returns out."""
+    """64-head fp8 decode for 1 to 8 rows: one partials launch and one merge
+    launch, with the per-row knobs of cfg (see _h64_decode_config). Returns out."""
     C = q.shape[0]
     dev = q.device
     kv = cache.view(torch.float8_e4m3fn)
@@ -778,80 +788,35 @@ def _sparse_mla_fwd_gfx950_fp8_h64(
     scales = (float(softmax_scale), q_scale, kv_scale)
     out_args = (out, kv_scale, out.stride(0), out.stride(1))
     f32 = torch.float32
-    if cfg["kernel"] == "small":
-        from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_small import (
-            _attention_partials,
-            _merge_head_groups,
-        )
-
-        splits = _H64_TOPK // pc["KEY_BLOCK"]
-        groups = _H64_HEADS // pc["HEAD_BLOCK"]
-        if pc["STATS_IN_PARTIAL"]:
-            partial = torch.empty(
-                (C * _H64_HEADS * splits * 514,), dtype=f32, device=dev
-            )
-            stats = None
-        else:
-            partial = torch.empty((C, _H64_HEADS, splits, 512), dtype=f32, device=dev)
-            stats = torch.empty((C, _H64_HEADS, splits, 2), dtype=f32, device=dev)
-        if pc["FLAT_ROWS"]:
-            grid = (C * groups * splits,)
-        elif pc["SPLIT_MAJOR_GRID"]:
-            grid = (C, splits, groups)
-        else:
-            grid = (C, groups, splits)
-        _attention_partials[grid](
-            *args, partial, stats, *scales,
-            ROWS=C, SPLITS=splits, BUFFER_CACHE=buffer_cache, **pc,
-        )  # fmt: skip
-        _merge_head_groups[(C, groups, 512 // mc["VALUE_BLOCK"])](
-            partial, stats, *out_args,
-            ROWS=C, SPLITS=splits, HEAD_BLOCK=pc["HEAD_BLOCK"],
-            SPLIT_INNER_SCRATCH=pc["SPLIT_INNER_SCRATCH"],
-            GROUP_STATISTICS=pc["GROUP_STATISTICS"], PRUNE_EMPTY=not buffer_cache,
-            STATS_IN_PARTIAL=pc["STATS_IN_PARTIAL"], **mc,
-        )  # fmt: skip
-        return out
-
-    from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_panel import (
+    from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_small import (
         _attention_partials,
+        _merge_head_groups,
     )
 
-    if cfg["kernel"] == "split":
-        from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_split import (
-            _attention_merge,
-        )
-
-        record = pc["RECORD_VALUE"]
-        record_args = {"RECORD_VALUE": record, "PACKED_STATS": pc["PACKED_STATS"]}
+    splits = _H64_TOPK // pc["KEY_BLOCK"]
+    groups = _H64_HEADS // pc["HEAD_BLOCK"]
+    if pc["STATS_IN_PARTIAL"]:
+        partial = torch.empty((C * _H64_HEADS * splits * 514,), dtype=f32, device=dev)
+        stats = None
     else:
-        from aiter.ops.triton._gluon_kernels.gfx950.attention.sparse_mla_fp8_h64_panel import (
-            _attention_merge,
-        )
-
-        record = pc["RECORD_WIDTH"]
-        record_args = {
-            "RECORD_WIDTH": record,
-            "COLOR_STEP": pc["COLOR_STEP"],
-            "PACK_STATS": pc["PACK_STATS"],
-        }
-    tile, splits = pc["HEAD_TILE"], pc["SPLITS"]
-    groups = _H64_HEADS // tile
-    partial = torch.empty((C, groups, splits, record * tile), dtype=f32, device=dev)
-    if pc.get("PACK_STATS"):
-        stats = partial
+        partial = torch.empty((C, _H64_HEADS, splits, 512), dtype=f32, device=dev)
+        stats = torch.empty((C, _H64_HEADS, splits, 2), dtype=f32, device=dev)
+    if pc["FLAT_ROWS"]:
+        grid = (C * groups * splits,)
+    elif pc["SPLIT_MAJOR_GRID"]:
+        grid = (C, splits, groups)
     else:
-        stats = torch.empty((C, groups, splits, 2, tile), dtype=f32, device=dev)
-    shape = {"HEADS": _H64_HEADS, "VALUE": 512}
-    _attention_partials[(C, groups, splits)](
+        grid = (C, groups, splits)
+    _attention_partials[grid](
         *args, partial, stats, *scales,
-        WIDTH=_H64_ROW, TOPK=_H64_TOPK, CACHE_BUFFER=buffer_cache,
-        LAYOUT=cfg["kernel"], allow_flush_denorm=True, **shape, **pc,
+        ROWS=C, SPLITS=splits, BUFFER_CACHE=buffer_cache, **pc,
     )  # fmt: skip
-    _attention_merge[(C, _H64_HEADS // mc["MERGE_HEADS"], 512 // mc["BC"])](
+    _merge_head_groups[(C, groups, 512 // mc["VALUE_BLOCK"])](
         partial, stats, *out_args,
-        SPLITS=splits, RECORD_HEADS=tile, allow_flush_denorm=True,
-        **shape, **record_args, **mc,
+        ROWS=C, SPLITS=splits, HEAD_BLOCK=pc["HEAD_BLOCK"],
+        SPLIT_INNER_SCRATCH=pc["SPLIT_INNER_SCRATCH"],
+        GROUP_STATISTICS=pc["GROUP_STATISTICS"], PRUNE_EMPTY=not buffer_cache,
+        STATS_IN_PARTIAL=pc["STATS_IN_PARTIAL"], **mc,
     )  # fmt: skip
     return out
 
@@ -940,8 +905,9 @@ def sparse_mla_fwd(
             instead of launching the combine.
         has_invalid: index stream carries -1 sentinels (masked out). Default
             False. On gfx950, a 64-head decode with fp8 q, an fp8_scalar
-            cache, fp8 dots and a [C, 2048] kv_indices table runs dedicated
-            kernels for the C in the "_sparse_mla_fp8_h64" config.
+            cache, fp8 dots and a [C, 2048] kv_indices table runs the
+            "_sparse_mla_fp8_h64" config row of its C: the 64-head small
+            kernel, or the fp8 kernel with the -1 ids masked.
         attn_sink: optional [H] f32 per-head sink: exp(sink) joins the softmax
             denominator (and the LSE) as a virtual key. None means no sink,
             which is not the same as a zero sink.
@@ -1145,22 +1111,24 @@ def sparse_mla_fwd(
         and kv_splits is None
         and not (skip_reduce or return_lse or has_sink or has_extra or epilogue)
     ):
-        cfg = _h64_decode_config(q, cache, block_size, table_width, out)
-        if cfg is not None:
-            out = _sparse_mla_fwd_gfx950_fp8_h64(
-                q,
-                q_scale,
-                cache,
-                kv_scale,
-                kv_indices,
-                softmax_scale,
-                out,
-                cfg,
-            )
-            return out, None
-    # gfx950's fp8 kernel, where it can address the caches. -1 sentinels and
-    # skip_reduce run the generic one, and the epilogue needs the rope inside the
-    # row.
+        h64 = _h64_decode_config(q, cache, block_size, table_width, out)
+    else:
+        h64 = None
+    if h64 is not None and h64["kernel"] == "small":
+        out = _sparse_mla_fwd_gfx950_fp8_h64(
+            q,
+            q_scale,
+            cache,
+            kv_scale,
+            kv_indices,
+            softmax_scale,
+            out,
+            h64,
+        )
+        return out, None
+    # gfx950's fp8 kernel, where it can address the caches. It takes -1 sentinels
+    # only with a 64-head config row; other -1 lists and skip_reduce run the
+    # generic one, and the epilogue needs the rope inside the row.
 
     # Custom kernel for better performance
     if (
@@ -1168,7 +1136,7 @@ def sparse_mla_fwd(
         and fmt == "fp8_scalar"
         and fp8_dots
         and not skip_reduce
-        and not has_invalid
+        and (not has_invalid or h64 is not None)
         and kv_lora_rank == 512
         and qk_rope_head_dim in (0, 64)
         and num_heads in (8, 16, 32, 64, 128)
@@ -1195,6 +1163,7 @@ def sparse_mla_fwd(
             inv_rope_positions=inv_rope_positions,
             inv_rope_cos_sin_cache=inv_rope_cos_sin_cache,
             out_mxfp8=out_mxfp8,
+            h64=h64,
         )
         if res is not None:
             return res

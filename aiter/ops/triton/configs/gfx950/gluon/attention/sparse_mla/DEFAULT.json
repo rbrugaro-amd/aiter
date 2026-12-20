@@ -181,114 +181,32 @@
       }
     },
     "M_12": {
-      "kernel": "split",
-      "partials": {
-        "HEAD_TILE": 32,
-        "SPLITS": 8,
-        "RECORD_VALUE": 544,
-        "LDS_VECTOR": 16,
-        "EARLY_STATS": true,
-        "FULL_PV_KEYS": false,
-        "PACKED_STATS": false,
-        "BALANCED_GATHER": true,
-        "PAD_PROBABILITY": true,
-        "PV_BF16": false,
-        "EARLY_STATS_PLAIN": true,
-        "num_warps": 8,
-        "waves_per_eu": 0
-      },
-      "merge": {
-        "BC": 16,
-        "MERGE_HEADS": 32,
-        "BUFFER_PARTIAL": true,
-        "CACHE_POLICY": ".cg",
-        "BUFFER_OUTPUT": true,
-        "NORMALIZE_WEIGHTS": true,
-        "LOCAL_HEAD_INDEX": true,
-        "num_warps": 1
-      }
+      "kernel": "fp8",
+      "BLOCK_H": 32,
+      "SPLITS": 8,
+      "num_warps": 8,
+      "LAZY_LOG2": 0
     },
     "M_16": {
-      "kernel": "panel",
-      "partials": {
-        "HEAD_TILE": 32,
-        "SPLITS": 8,
-        "RECORD_WIDTH": 544,
-        "PV_MODE": "wide128",
-        "COLOR_STEP": 0,
-        "PACK_STATS": false,
-        "PAD_PROB": true,
-        "PAD_QUERY_CACHE": true,
-        "COMPACT_REDUCE": true,
-        "PV_BF16": true,
-        "BALANCED_GATHER": false,
-        "REFILL": false,
-        "num_warps": 8,
-        "waves_per_eu": 2
-      },
-      "merge": {
-        "BC": 16,
-        "MERGE_HEADS": 32,
-        "L2_PARTIALS": true,
-        "BUFFER_MERGE": false,
-        "BUFFER_OUTPUT": false,
-        "num_warps": 1
-      }
+      "kernel": "fp8",
+      "BLOCK_H": 32,
+      "SPLITS": 8,
+      "num_warps": 8,
+      "LAZY_LOG2": 0
     },
     "M_24": {
-      "kernel": "split",
-      "partials": {
-        "HEAD_TILE": 64,
-        "SPLITS": 8,
-        "RECORD_VALUE": 512,
-        "LDS_VECTOR": 16,
-        "EARLY_STATS": false,
-        "FULL_PV_KEYS": true,
-        "PACKED_STATS": false,
-        "BALANCED_GATHER": false,
-        "PAD_PROBABILITY": false,
-        "PV_BF16": true,
-        "EARLY_STATS_PLAIN": false,
-        "num_warps": 8,
-        "waves_per_eu": 2
-      },
-      "merge": {
-        "BC": 16,
-        "MERGE_HEADS": 32,
-        "BUFFER_PARTIAL": true,
-        "CACHE_POLICY": "",
-        "BUFFER_OUTPUT": false,
-        "NORMALIZE_WEIGHTS": false,
-        "LOCAL_HEAD_INDEX": false,
-        "num_warps": 1
-      }
+      "kernel": "fp8",
+      "BLOCK_H": 32,
+      "SPLITS": 4,
+      "num_warps": 8,
+      "LAZY_LOG2": 0
     },
     "M_32": {
-      "kernel": "panel",
-      "partials": {
-        "HEAD_TILE": 32,
-        "SPLITS": 4,
-        "RECORD_WIDTH": 512,
-        "PV_MODE": "panels64",
-        "COLOR_STEP": 0,
-        "PACK_STATS": false,
-        "PAD_PROB": false,
-        "PAD_QUERY_CACHE": false,
-        "COMPACT_REDUCE": false,
-        "PV_BF16": true,
-        "BALANCED_GATHER": false,
-        "REFILL": true,
-        "num_warps": 8,
-        "waves_per_eu": 1
-      },
-      "merge": {
-        "BC": 32,
-        "MERGE_HEADS": 64,
-        "L2_PARTIALS": false,
-        "BUFFER_MERGE": false,
-        "BUFFER_OUTPUT": true,
-        "num_warps": 4
-      }
+      "kernel": "fp8",
+      "BLOCK_H": 32,
+      "SPLITS": 4,
+      "num_warps": 8,
+      "LAZY_LOG2": 0
     }
   }
 }
