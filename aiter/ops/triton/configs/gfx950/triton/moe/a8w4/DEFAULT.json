@@ -167,6 +167,14 @@
         "num_warps": 4,
         "waves_per_eu": 0
     },
+    "bm16_n7168_k384": {
+        "BLOCK_SIZE_K": 512,
+        "BLOCK_SIZE_N": 128,
+        "matrix_instr_nonkdim": 16,
+        "num_stages": 1,
+        "num_warps": 4,
+        "waves_per_eu": 0
+    },
     "bm16_n7168_k512": {
         "BLOCK_SIZE_K": 256,
         "BLOCK_SIZE_N": 256,
@@ -180,6 +188,15 @@
         "BLOCK_SIZE_N": 64,
         "matrix_instr_nonkdim": 16,
         "num_stages": 2,
+        "num_warps": 4,
+        "waves_per_eu": 0
+    },
+    "bm16_n768_k7168": {
+        "BLOCK_SIZE_K": 256,
+        "BLOCK_SIZE_N": 128,
+        "SPLIT_K": 7,
+        "matrix_instr_nonkdim": 16,
+        "num_stages": 3,
         "num_warps": 4,
         "waves_per_eu": 0
     },

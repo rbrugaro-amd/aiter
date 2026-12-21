@@ -22,6 +22,7 @@ from aiter.ops.triton._triton_kernels.moe.moe_op_gemm_a8w4 import (
     _moe_gemm_a8w4 as _moe_gemm_a8w4_triton,
 )
 from aiter.ops.triton.moe.moe_routing.routing import RoutingData
+from aiter.ops.triton.moe.quant_moe import downcast_to_mxfp
 from aiter.ops.triton.moe.reduce import (
     EpCombineScatter,
     reduce_grouped,
@@ -126,7 +127,8 @@ def get_kernel_config_triton(m, n, k, routing_data, swizzle_mx_scale=None):
             "group_m": group_m,
             "xcd_swizzle": xcd_swizzle,
             "w_cache_modifier": w_cache_modifier,
-            "split_k": split_k,
+            # Few rows per expert (decode) leave most CUs idle without split-K.
+            "split_k": tuned.get("SPLIT_K", split_k),
             "waves_per_eu": tuned.get("waves_per_eu", 0),
             "matrix_instr_nonkdim": tuned.get("matrix_instr_nonkdim", 16),
             "kpack": tuned.get("kpack", 1),
@@ -455,6 +457,11 @@ def moe_gemm_a8w4(
         X_SCALE_TDM = (
             mx_scale_block_k < ASYNC_COPY_MIN_SCALE_WIDTH or K % config["block_k"] != 0
         )
+    # The GEMM epilogue emits MXFP8 only without split-K. With split-K, the
+    # partials are reduced with the SwiGLU and the result is quantized after.
+    split_k_mx_out = out_mx_quant and config["split_k"] > 1
+    if split_k_mx_out:
+        out_mx_quant = False
     if apply_swiglu and config["split_k"] > 1:
         apply_swiglu_matmul = False
         reduction_n_matmul = 1
@@ -867,6 +874,8 @@ def moe_gemm_a8w4(
         residual=residual,
         indx_valid=group_valid,
     )
+    if split_k_mx_out:
+        return downcast_to_mxfp(y_final, torch.float8_e4m3fn, axis=1)
     return y_final
 
 
